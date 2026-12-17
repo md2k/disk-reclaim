@@ -4,6 +4,7 @@
 import io
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -342,6 +343,108 @@ class SelectionTests(unittest.TestCase):
     def test_fit_keeps_the_end(self):
         self.assertEqual(r.fit("/a/very/long/path/.terraform", 12), "…/.terraform")
         self.assertEqual(r.fit("short", 12), "short")
+
+
+class SpaceTests(Base):
+    BOOT = 1791801117
+    AVAIL, IMPORTANT = 119286214656, 178640724393
+    TOP = ("Processes: 812 total, 4 running\nPhysMem: 35G used\n\n"
+           "PID    MEM    COMMAND         \n"
+           "571    63G    fseventsd       \n"
+           "87717  6046M+ com.apple.Virtua\n"
+           "66139  1772M- Microsoft Teams \n"
+           "4242   512K   tiny\n")
+
+    def apfs(self):
+        def vol(name, role, size):
+            return {"Name": name, "Roles": [role] if role else [], "CapacityInUse": size}
+        other = {"ContainerReference": "disk5", "CapacityCeiling": 950 * r.GiB, "CapacityFree": 300 * r.GiB,
+                 "Volumes": [vol("SSD", None, 600 * r.GiB)]}
+        main = {"ContainerReference": "disk3", "CapacityCeiling": 460 * r.GiB, "CapacityFree": 111 * r.GiB,
+                "Volumes": [vol("Macintosh HD", "System", 12 * r.GiB), vol("Preboot", "Preboot", 10 * r.GiB),
+                            vol("Recovery", "Recovery", r.GiB), vol("Update", "Update", 85 * r.MiB),
+                            vol("Data", "Data", 265 * r.GiB), vol("VM", "VM", 60 * r.GiB)]}
+        return plistlib.dumps({"Containers": [other, main]}).decode()
+
+    def outputs(self, swap_used="59850.12M"):
+        sysctl = (f"{36 * r.GiB}\ntotal = 61440.00M  used = {swap_used}  free = 1589.88M  (encrypted)\n"
+                  f"{{ sec = {self.BOOT}, usec = 976501 }} Mon Oct 12 12:31:57 2026\n")
+        return {
+            f"info -plist {r.HOME}": (0, plistlib.dumps({"APFSContainerReference": "disk3"}).decode()),
+            "apfs list -plist": (0, self.apfs()),
+            "-n hw.memsize vm.swapusage kern.boottime": (0, sysctl),
+            "-l 1 -o mem -n 5 -stats pid,mem,command": (0, self.TOP),
+            f"-l JavaScript -e {r.PURGEABLE_JXA} {r.HOME}": (0, f"{self.AVAIL} {self.IMPORTANT}\n"),
+        }
+
+    def overview(self, outputs):
+        run = fake_run(outputs)
+        with mock.patch.object(r, "IS_MAC", True), mock.patch.object(r, "find_tool", lambda n: "/fake/" + n), \
+                mock.patch.object(r, "_run", run):
+            return r.space_overview(), run
+
+    def test_overview_splits_the_container_by_volume_role(self):
+        sp, _ = self.overview(self.outputs())
+        self.assertEqual((sp.total, sp.free), (460 * r.GiB, 111 * r.GiB))
+        got = {label: size for label, size, _ in sp.groups}
+        self.assertEqual(got, {"data": 265 * r.GiB, "swap": 60 * r.GiB, "macOS": 23 * r.GiB + 85 * r.MiB})
+        self.assertEqual(sp.purgeable, self.IMPORTANT - self.AVAIL)
+
+    def test_high_swap_lists_the_biggest_memory_users(self):
+        sp, _ = self.overview(self.outputs())
+        self.assertTrue(sp.swap_high)
+        self.assertEqual(sp.top_memory, [(571, 63 * r.GiB, "fseventsd"), (87717, 6046 * r.MiB, "com.apple.Virtua"),
+                                         (66139, 1772 * r.MiB, "Microsoft Teams"), (4242, 512 * 1024, "tiny")])
+
+    def test_low_swap_skips_top(self):
+        sp, run = self.overview(self.outputs(swap_used="512.00M"))
+        self.assertFalse(sp.swap_high)
+        self.assertEqual(sp.top_memory, [])
+        self.assertFalse(any(c[0].endswith("/top") for c in run.calls))
+
+    def test_overview_falls_back_without_diskutil(self):
+        out = self.outputs()
+        del out["apfs list -plist"]
+        sp, _ = self.overview(out)
+        self.assertEqual(sp.groups, [])
+        self.assertEqual(sp.total, shutil.disk_usage(r.HOME).total)
+
+    def test_no_overview_off_mac(self):
+        with mock.patch.object(r, "IS_MAC", False):
+            self.assertIsNone(r.space_overview())
+
+    def test_lines_explain_where_the_space_went(self):
+        sp, _ = self.overview(self.outputs())
+        text = "\n".join(r.space_lines(sp, now=self.BOOT + 66.5 * DAY))
+        for want in ("460.0G", "data", "265.0G", "swap", "60.0G", "RAM 36.0G", "up 66d", "System 12.0G",
+                     "111.0G", "purgeable 55.3G", "reboot", "fseventsd 63.0G (pid 571)"):
+            self.assertIn(want, text)
+
+    def test_report_and_json_include_the_overview(self):
+        sp, _ = self.overview(self.outputs())
+        out = io.StringIO()
+        r.print_report([], limit=10, out=out, space=sp)
+        self.assertIn("where the space is", out.getvalue())
+        data = json.loads(json.dumps(r.report_json([], [], space=sp)))
+        self.assertEqual(data["space"]["swap_used"], sp.swap_used)
+
+    def run_main(self, overview):
+        out = io.StringIO()
+        with mock.patch.object(r, "scan", lambda cfg, progress=None: ([], [])), \
+                mock.patch.object(r, "space_overview", overview), mock.patch("sys.stdout", out):
+            self.assertEqual(r.main(["--dry-run", "--json", "--root", self.root]), 0)
+        return json.loads(out.getvalue())
+
+    def test_main_reports_the_overview(self):
+        data = self.run_main(lambda: r.Space(total=10, free=4, swap_used=3))
+        self.assertEqual((data["space"]["free"], data["space"]["swap_used"]), (4, 3))
+
+    def test_broken_overview_is_only_a_warning(self):
+        def boom():
+            raise ValueError("bad plist")
+        data = self.run_main(boom)
+        self.assertIsNone(data["space"])
+        self.assertIn("disk overview: bad plist", data["warnings"])
 
 
 class CliTests(Base):

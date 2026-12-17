@@ -13,13 +13,14 @@ import errno
 import json
 import locale
 import os
+import plistlib
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -709,6 +710,152 @@ def detect_tm_snapshots() -> Optional[Category]:
     return cat
 
 
+# ---------------------------------------------------------------- where the space is (macOS)
+
+
+SWAP_WARN = 0.25  # swap in use above this share of RAM: list the processes holding the most memory
+TOP_MEMORY = 5
+MACOS_ROLES = ("System", "Preboot", "Recovery", "Update", "xART", "Hardware", "Prelogin", "Installer")
+# Free space of the volume holding argv[0], without and with what macOS can purge on demand.
+PURGEABLE_JXA = ('ObjC.import("Foundation"); function run(argv) { '
+                 'var a = $.NSURLVolumeAvailableCapacityKey, i = $.NSURLVolumeAvailableCapacityForImportantUsageKey; '
+                 'var d = $.NSURL.fileURLWithPath(argv[0]).resourceValuesForKeysError($([a, i]), null); '
+                 'return ObjC.unwrap(d.objectForKey(a)) + " " + ObjC.unwrap(d.objectForKey(i)); }')
+_UNITS = {"B": 1, "K": 1024, "M": MiB, "G": GiB, "T": GiB * 1024}
+
+
+@dataclass
+class Space:
+    total: int
+    free: int
+    groups: List[Tuple[str, int, str]] = field(default_factory=list)  # (label, bytes, detail)
+    purgeable: Optional[int] = None        # macOS's estimate of what it can free on demand
+    ram: int = 0
+    swap_total: int = 0
+    swap_used: int = 0
+    boot: Optional[float] = None
+    top_memory: List[Tuple[int, int, str]] = field(default_factory=list)  # (pid, bytes, command)
+
+    @property
+    def swap_high(self) -> bool:
+        return self.ram > 0 and self.swap_used >= SWAP_WARN * self.ram
+
+
+def _size(num: str, unit: str) -> int:
+    return int(float(num) * _UNITS[unit])
+
+
+def parse_apfs_container(text: str, ref: str) -> Optional[Tuple[int, int, List[Tuple[str, str, int]]]]:
+    """(size, free, [(role, name, bytes in use)]) of one container in `diskutil apfs list -plist`."""
+    for c in plistlib.loads(text.encode()).get("Containers", []):
+        if c.get("ContainerReference") == ref:
+            vols = [((v.get("Roles") or [""])[0], v.get("Name", "?"), int(v.get("CapacityInUse", 0)))
+                    for v in c.get("Volumes", [])]
+            return int(c["CapacityCeiling"]), int(c["CapacityFree"]), vols
+    return None
+
+
+def group_volumes(vols: List[Tuple[str, str, int]]) -> List[Tuple[str, int, str]]:
+    """Data, swap and one row for macOS's own volumes; any other volume keeps its name."""
+    groups: List[Tuple[str, int, str]] = []
+    for role, name, size in vols:
+        if role == "Data":
+            groups.append(("data", size, "your files, apps and local snapshots"))
+        elif role == "VM":
+            groups.append(("swap", size, ""))
+        elif role not in MACOS_ROLES:
+            groups.append((name, size, f"{role or 'other'} volume"))
+    system = [(role, size) for role, _, size in vols if role in MACOS_ROLES]
+    if system:
+        groups.append(("macOS", sum(s for _, s in system), ", ".join(f"{r} {human(s)}" for r, s in system)))
+    return sorted(groups, key=lambda g: g[1], reverse=True)
+
+
+def parse_sysctl(text: str) -> Tuple[int, int, int, Optional[float]]:
+    """(RAM, swap total, swap used, boot time) from `sysctl -n hw.memsize vm.swapusage kern.boottime`."""
+    ram = re.match(r"\s*(\d+)\s*$", text.splitlines()[0]) if text.strip() else None
+    swap = re.search(r"total = ([\d.]+)([KMGT])\s+used = ([\d.]+)([KMGT])", text)
+    boot = re.search(r"sec = (\d+)", text)
+    return (int(ram.group(1)) if ram else 0,
+            _size(swap.group(1), swap.group(2)) if swap else 0,
+            _size(swap.group(3), swap.group(4)) if swap else 0,
+            float(boot.group(1)) if boot else None)
+
+
+_TOP_RE = re.compile(r"^\s*(\d+)\s+([\d.]+)([BKMGT])[+-]?\s+(.+?)\s*$")
+
+
+def parse_top_memory(text: str) -> List[Tuple[int, int, str]]:
+    """(pid, memory, command) rows of `top -l 1 -stats pid,mem,command`."""
+    rows: List[Tuple[int, int, str]] = []
+    table = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("PID"):
+            table = True
+            continue
+        m = _TOP_RE.match(line) if table else None
+        if m:
+            rows.append((int(m.group(1)), _size(m.group(2), m.group(3)), m.group(4)))
+    return rows
+
+
+def parse_purgeable(text: str) -> Optional[int]:
+    nums = re.findall(r"\d+", text)
+    return max(0, int(nums[1]) - int(nums[0])) if len(nums) >= 2 else None
+
+
+def space_overview() -> Optional[Space]:
+    """How the disk holding the home folder is used, volume by volume (macOS only)."""
+    if not IS_MAC:
+        return None
+    du = shutil.disk_usage(HOME)
+    sp = Space(total=du.total, free=du.free)
+    info = _cmd_out(["diskutil", "info", "-plist", HOME])
+    ref = plistlib.loads(info.encode()).get("APFSContainerReference") if info else None
+    listing = _cmd_out(["diskutil", "apfs", "list", "-plist"]) if ref else None
+    found = parse_apfs_container(listing, ref) if listing else None
+    if found:
+        sp.total, sp.free, vols = found
+        sp.groups = group_volumes(vols)
+    sp.ram, sp.swap_total, sp.swap_used, sp.boot = parse_sysctl(
+        _cmd_out(["sysctl", "-n", "hw.memsize", "vm.swapusage", "kern.boottime"]) or "")
+    if sp.swap_high:
+        sp.top_memory = parse_top_memory(_cmd_out(
+            ["top", "-l", "1", "-o", "mem", "-n", str(TOP_MEMORY), "-stats", "pid,mem,command"]) or "")
+    sp.purgeable = parse_purgeable(_cmd_out(["osascript", "-l", "JavaScript", "-e", PURGEABLE_JXA, HOME]) or "")
+    return sp
+
+
+def swap_detail(sp: Space, now: float) -> str:
+    parts = [f"{human(sp.swap_used)} of {human(sp.swap_total)} in use"]
+    if sp.ram:
+        parts.append(f"RAM {human(sp.ram)}")
+    if sp.boot:
+        parts.append(f"up {int((now - sp.boot) // DAY)}d")
+    return ", ".join(parts)
+
+
+def space_lines(sp: Space, now: Optional[float] = None) -> List[str]:
+    """Plain-text breakdown of the disk: what each part is and what frees it."""
+    now = now or time.time()
+    lines = [f"where the space is   disk {human(sp.total)}"]
+    groups = list(sp.groups)
+    if not any(g[0] == "swap" for g in groups) and sp.swap_total:
+        groups.append(("swap", sp.swap_total, ""))
+    for label, size, detail in groups:
+        if label == "swap":
+            detail = swap_detail(sp, now)
+        lines.append(f"  {label:<8} {human(size):>8}   {detail}")
+    extra = f"plus purgeable {human(sp.purgeable)} macOS frees on demand (snapshots, caches)" if sp.purgeable else ""
+    lines.append(f"  {'free':<8} {human(sp.free):>8}   {extra}".rstrip())
+    if sp.swap_high:
+        who = ", ".join(f"{cmd} {human(size)} (pid {pid})" for pid, size, cmd in sp.top_memory[:3])
+        lines.append("  swap is high: restarting what holds the memory, or a reboot, frees it")
+        if who:
+            lines.append(f"  most memory: {who}")
+    return lines
+
+
 # ---------------------------------------------------------------- scan
 
 
@@ -845,10 +992,12 @@ def headline() -> str:
     return f"disk-reclaim {__version__}   {human(du.free)} free of {human(du.total)}{who}"
 
 
-def print_report(cats: List[Category], limit: int, out=None) -> None:
+def print_report(cats: List[Category], limit: int, out=None, space: Optional[Space] = None) -> None:
     out = out or sys.stdout
     now = time.time()
     print(headline() + "\n", file=out)
+    if space:
+        print("\n".join(space_lines(space, now)) + "\n", file=out)
     if not cats:
         print("nothing found to reclaim", file=out)
         return
@@ -871,11 +1020,12 @@ def print_report(cats: List[Category], limit: int, out=None) -> None:
           "Run reclaim without --dry-run to choose and clean.", file=out)
 
 
-def report_json(cats: List[Category], warnings: List[str]) -> dict:
+def report_json(cats: List[Category], warnings: List[str], space: Optional[Space] = None) -> dict:
     du = shutil.disk_usage(HOME)
     return {
         "version": __version__,
         "disk": {"total": du.total, "free": du.free},
+        "space": asdict(space) if space else None,
         "categories": [{
             "key": c.key, "title": c.title, "hint": c.hint, "total": c.total(),
             "items": [{
@@ -890,7 +1040,7 @@ def report_json(cats: List[Category], warnings: List[str]) -> dict:
 # ---------------------------------------------------------------- picker (curses)
 
 
-KEYS_MAIN = "↑↓ move  space toggle  a all  → open  c clean  q quit"
+KEYS_MAIN = "↑↓ move  space toggle  a all  → open  c clean  i disk  q quit"
 KEYS_CAT = "↑↓ move  space toggle  a all  s sort  ← back  c clean  q quit"
 SORTS = ("size", "age", "name")
 
@@ -927,12 +1077,13 @@ def fit(text: str, width: int) -> str:
 
 
 class Tui:
-    def __init__(self, scr, cats: List[Category], cfg: Config) -> None:
-        self.scr, self.cats, self.cfg = scr, cats, cfg
+    def __init__(self, scr, cats: List[Category], cfg: Config, space: Optional[Space] = None) -> None:
+        self.scr, self.cats, self.cfg, self.space = scr, cats, cfg, space
         self.cat: Optional[Category] = None
         self.main_pos = self.item_pos = self.top = 0
         self.sort = "size"
-        self.msg = ""
+        self.msg = (f"swap {human(space.swap_used)} in use, a reboot frees it  (i: where the space is)"
+                    if space and space.swap_high else "")
         self.log: List[Result] = []
         try:
             curses.curs_set(0)
@@ -1188,6 +1339,13 @@ class Tui:
             lines = [f"{x.item.label}: {x.message}" for x in bad]
             self.dialog(f"{len(bad)} item(s) not cleaned", lines, "any key to continue")
 
+    def show_space(self) -> None:
+        if not self.space:
+            self.msg = "no disk details on this system"
+            return
+        lines = space_lines(self.space)
+        self.dialog(lines[0], [x[2:] for x in lines[1:]], "any key to continue")
+
     def loop(self) -> None:
         while True:
             self.draw()
@@ -1220,15 +1378,17 @@ class Tui:
                 self.cycle_sort()
             elif k == ord("c"):
                 self.clean()
+            elif k == ord("i"):
+                self.show_space()
 
 
-def run_tui(cats: List[Category], cfg: Config) -> List[Result]:
+def run_tui(cats: List[Category], cfg: Config, space: Optional[Space] = None) -> List[Result]:
     os.environ.setdefault("ESCDELAY", "25")  # Esc goes back without a 1 s pause
     locale.setlocale(locale.LC_ALL, "")
     log: List[Result] = []
 
     def body(scr) -> None:
-        tui = Tui(scr, cats, cfg)
+        tui = Tui(scr, cats, cfg, space)
         try:
             tui.loop()
         finally:
@@ -1306,17 +1466,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     progress = Progress(enabled=sys.stderr.isatty() and not args.json)
     try:
         cats, warnings = scan(cfg, progress)
+        progress.show("checking disk volumes")
+        try:
+            space = space_overview()
+        except Exception as e:  # the overview is extra; it must not end the run
+            space = None
+            warnings.append(f"disk overview: {e}")
     except KeyboardInterrupt:
         progress.done()
         return 130
     progress.done()
 
     if args.json:
-        json.dump(report_json(cats, warnings), sys.stdout, indent=2)
+        json.dump(report_json(cats, warnings, space), sys.stdout, indent=2)
         print()
         return 0
     if args.dry_run:
-        print_report(cats, args.limit)
+        print_report(cats, args.limit, space=space)
         for w in warnings:
             print(f"warning: {w}", file=sys.stderr)
         return 0
@@ -1328,10 +1494,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             rest = sys.argv[1:] if argv is None else list(argv)
             os.execvp("sudo", ["sudo", sys.executable, os.path.realpath(__file__)] + rest)
     if not cats:
+        if space:
+            print("\n".join(space_lines(space)) + "\n")
         print("nothing found to reclaim")
         return 0
     try:
-        log = run_tui(cats, cfg)
+        log = run_tui(cats, cfg, space)
     except KeyboardInterrupt:
         return 130
     if log:
