@@ -2,7 +2,8 @@
 
 `reclaim` finds disk space you can safely get back, then lets you pick what to clean in a terminal UI.
 It looks for stale build folders, tool caches, old tool versions, browser leftovers, Docker junk and
-Time Machine local snapshots. Nothing is deleted until you confirm.
+Time Machine local snapshots. Nothing is deleted until you confirm. On macOS it also shows where the rest of
+the disk went: system volumes, swap and purgeable space.
 
 Python 3.9+, standard library only. Built for macOS; the generic parts also work on Linux.
 
