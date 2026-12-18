@@ -356,21 +356,26 @@ class SpaceTests(Base):
            "4242   512K   tiny\n")
 
     def apfs(self):
-        def vol(name, role, size):
-            return {"Name": name, "Roles": [role] if role else [], "CapacityInUse": size}
+        def vol(dev, name, role, size):
+            return {"DeviceIdentifier": dev, "Name": name, "Roles": [role] if role else [], "CapacityInUse": size}
         other = {"ContainerReference": "disk5", "CapacityCeiling": 950 * r.GiB, "CapacityFree": 300 * r.GiB,
-                 "Volumes": [vol("SSD", None, 600 * r.GiB)]}
+                 "Volumes": [vol("disk5s1", "SSD", None, 600 * r.GiB)]}
         main = {"ContainerReference": "disk3", "CapacityCeiling": 460 * r.GiB, "CapacityFree": 111 * r.GiB,
-                "Volumes": [vol("Macintosh HD", "System", 12 * r.GiB), vol("Preboot", "Preboot", 10 * r.GiB),
-                            vol("Recovery", "Recovery", r.GiB), vol("Update", "Update", 85 * r.MiB),
-                            vol("Data", "Data", 265 * r.GiB), vol("VM", "VM", 60 * r.GiB)]}
+                "Volumes": [vol("disk3s1", "Macintosh HD", "System", 12 * r.GiB),
+                            vol("disk3s2", "Preboot", "Preboot", 10 * r.GiB),
+                            vol("disk3s3", "Recovery", "Recovery", r.GiB),
+                            vol("disk3s4", "Update", "Update", 85 * r.MiB),
+                            vol("disk3s5", "Data", "Data", 265 * r.GiB), vol("disk3s6", "VM", "VM", 60 * r.GiB)]}
         return plistlib.dumps({"Containers": [other, main]}).decode()
 
     def outputs(self, swap_used="59850.12M"):
         sysctl = (f"{36 * r.GiB}\ntotal = 61440.00M  used = {swap_used}  free = 1589.88M  (encrypted)\n"
                   f"{{ sec = {self.BOOT}, usec = 976501 }} Mon Oct 12 12:31:57 2026\n")
+        # diskutil info takes a mount point or device, not a folder, so the home folder's device comes from df
+        df = ("Filesystem   512-blocks      Used Available Capacity  Mounted on\n"
+              "/dev/disk3s5  965595304 623598904 162670600    80%    /System/Volumes/Data\n")
         return {
-            f"info -plist {r.HOME}": (0, plistlib.dumps({"APFSContainerReference": "disk3"}).decode()),
+            f"-P {r.HOME}": (0, df),
             "apfs list -plist": (0, self.apfs()),
             "-n hw.memsize vm.swapusage kern.boottime": (0, sysctl),
             "-l 1 -o mem -n 5 -stats pid,mem,command": (0, self.TOP),
