@@ -24,6 +24,32 @@ Browser code-sign clones: Chrome-family browsers copy their own app into your te
 background update can't break the running browser. They should delete the copy when they quit. A crash,
 force-quit or restart with the browser open leaves it behind, about 1.5 GB each.
 
+## Where the space is (macOS)
+
+`df` on your data volume shows only that volume's use, while free space is shared by every volume on the
+disk, so used plus free falls short of the disk size. The report starts with the whole disk (the APFS
+container that holds your home folder), and `i` in the picker shows the same:
+
+```
+where the space is   disk 460.0G
+  data        265.0G   your files, apps and local snapshots
+  swap         60.0G   55.0G of 59.0G in use, RAM 36.0G, up 66d
+  macOS        23.1G   System 12.0G, Preboot 10.0G, Recovery 1.0G, Update 85.0M
+  free        111.0G   plus purgeable 55.3G macOS frees on demand (snapshots, caches)
+  swap is high: restarting what holds the memory, or a reboot, frees it
+  most memory: fseventsd 63.0G (pid 571), com.apple.Virtua 5.9G (pid 4242), …
+```
+
+- **data**: the volume with your files. Its size includes what local snapshots hold.
+- **swap**: macOS's swap files. They grow under memory pressure and shrink only when that memory is freed.
+  When swap passes a quarter of your RAM, the processes holding the most memory are listed. One holding far
+  more than it should is probably leaking: restarting it, or a reboot, frees the swap.
+- **macOS**: the system, boot, recovery and update volumes. Nothing to clean there.
+- **free** is what `df` shows as available. **Purgeable** is macOS's own estimate of what it can free on
+  demand: local snapshots, caches apps marked purgeable, and similar. Finder counts it as free, `df` doesn't.
+  macOS doesn't tell how much each local snapshot holds (only Disk Utility shows that), so snapshot rows
+  have no size.
+
 ## Item states
 
 | State | Colour | Meaning |
@@ -80,6 +106,7 @@ Under sudo, reclaim still works on your files: it uses your home folder, and run
 | ← or Esc | | back to categories |
 | s | | sort by size, age or name |
 | c | clean the selection | clean the selection |
+| i | where the space is | where the space is |
 | q | quit | quit |
 
 ## Notes
