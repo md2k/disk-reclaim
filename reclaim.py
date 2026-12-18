@@ -745,10 +745,17 @@ def _size(num: str, unit: str) -> int:
     return int(float(num) * _UNITS[unit])
 
 
-def parse_apfs_container(text: str, ref: str) -> Optional[Tuple[int, int, List[Tuple[str, str, int]]]]:
-    """(size, free, [(role, name, bytes in use)]) of one container in `diskutil apfs list -plist`."""
+def parse_df_device(text: str) -> Optional[str]:
+    """Device of `df -P <path>` without /dev/, e.g. disk3s5."""
+    fields = text.strip().splitlines()[-1].split() if text.strip() else []
+    return fields[0][len("/dev/"):] if fields and fields[0].startswith("/dev/") else None
+
+
+def parse_apfs_container(text: str, device: str) -> Optional[Tuple[int, int, List[Tuple[str, str, int]]]]:
+    """(size, free, [(role, name, bytes in use)]) of the container holding a volume, from
+    `diskutil apfs list -plist`."""
     for c in plistlib.loads(text.encode()).get("Containers", []):
-        if c.get("ContainerReference") == ref:
+        if any(v.get("DeviceIdentifier") == device for v in c.get("Volumes", [])):
             vols = [((v.get("Roles") or [""])[0], v.get("Name", "?"), int(v.get("CapacityInUse", 0)))
                     for v in c.get("Volumes", [])]
             return int(c["CapacityCeiling"]), int(c["CapacityFree"]), vols
@@ -810,10 +817,10 @@ def space_overview() -> Optional[Space]:
         return None
     du = shutil.disk_usage(HOME)
     sp = Space(total=du.total, free=du.free)
-    info = _cmd_out(["diskutil", "info", "-plist", HOME])
-    ref = plistlib.loads(info.encode()).get("APFSContainerReference") if info else None
-    listing = _cmd_out(["diskutil", "apfs", "list", "-plist"]) if ref else None
-    found = parse_apfs_container(listing, ref) if listing else None
+    # diskutil info wants a mount point or device, not a folder: take the home folder's device from df
+    device = parse_df_device(_cmd_out(["df", "-P", HOME]) or "")
+    listing = _cmd_out(["diskutil", "apfs", "list", "-plist"]) if device else None
+    found = parse_apfs_container(listing, device) if listing else None
     if found:
         sp.total, sp.free, vols = found
         sp.groups = group_volumes(vols)
