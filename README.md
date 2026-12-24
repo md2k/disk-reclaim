@@ -3,8 +3,8 @@
 `reclaim` finds disk space you can safely get back, then lets you pick what to clean in a terminal UI.
 It looks for stale build folders, tool caches, old tool versions, browser leftovers, Docker junk and
 Time Machine local snapshots, the Trash and downloaded AI models. Nothing is deleted until you confirm. It
-also shows the biggest folders and what grew since last time, and on macOS where the rest of the disk went:
-system volumes, swap and purgeable space.
+also accounts for the rest of the disk (apps and their data, code, system), shows what grew since last time,
+and on macOS the system volumes, swap and purgeable space.
 
 Python 3.9+, standard library only. Built for macOS; the generic parts also work on Linux.
 
@@ -21,8 +21,8 @@ make install        # links ~/bin/reclaim (PREFIX=... to change)
 ```sh
 reclaim             # scan, then choose in the picker
 reclaim --dry-run   # scan and print a report, never deletes
-reclaim --rocks     # only the biggest folders and what changed since last time
-reclaim --no-rocks  # quicker: skip sizing the whole home folder
+reclaim --rocks     # only where the space is and what changed since last time
+reclaim --skip sizes   # quickest: clean without sizing the disk
 sudo reclaim        # include folders your user can't read
 ```
 

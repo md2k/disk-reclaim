@@ -31,7 +31,7 @@ try:
 except ImportError:  # e.g. Windows without windows-curses; --dry-run still works
     curses = None  # type: ignore[assignment]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 IS_MAC = sys.platform == "darwin"
 DAY = 86400.0
@@ -88,6 +88,7 @@ class Item:
     command: Optional[List[str]] = None    # run instead of rm when set
     as_user: bool = False                  # under sudo, run the command as the invoking user
     selected: bool = False
+    covers: Optional[str] = None           # folder their size is part of, when there is no path
 
     def __post_init__(self) -> None:
         self.selected = self.status == PRESELECT
@@ -135,6 +136,7 @@ class Config:
     older_than: float = 7.0                # days; project leftovers unused longer are preselected
     big_file: int = GiB                    # files at least this big are listed; 0 = off
     min_size: int = MiB                    # smaller project leftovers are not listed
+    skip: Set[str] = field(default_factory=set)  # parts left out on request, see SKIPPABLE
 
 
 # ---------------------------------------------------------------- helpers
@@ -586,7 +588,7 @@ def detect_caches() -> Category:
             last_used=last, path=None if command else path,
             guard=None if command else os.path.dirname(path),
             expect_name=None if command else os.path.basename(path),
-            command=command, as_user=bool(command)))
+            command=command, as_user=bool(command), covers=path))
 
     def tool_cmd(name: str, *args: str) -> Optional[List[str]]:
         tool = find_tool(name)
@@ -746,12 +748,13 @@ def _add_ollama(cat: Category, models_dir: str) -> None:
         if out is not None:
             for name, size in parse_ollama_list(out):
                 cat.items.append(Item(label=f"ollama: {name}", size=size, status=REVIEW,
-                                      note="layers may be shared", command=[ollama, "rm", name], as_user=True))
+                                      note="layers may be shared", command=[ollama, "rm", name], as_user=True,
+                                      covers=models_dir))
             return
     size, last = dir_usage(models_dir)
     if size >= MiB:
         cat.items.append(Item(label="ollama: all models", size=size, status=PROTECTED,
-                              note="start ollama to list", last_used=last))
+                              note="start ollama to list", last_used=last, covers=models_dir))
 
 
 # ---------------------------------------------------------------- browser code-sign clones (macOS)
@@ -1114,19 +1117,22 @@ def scan(cfg: Config, progress: Optional[Progress] = None) -> Tuple[List[Categor
             progress.show("checking browser leftovers")
         keep(safe("browser clones", detect_browser_clones))
         keep(safe("time machine", detect_tm_snapshots))
-    if progress:
-        progress.show("checking docker")
-    keep(safe("docker", detect_docker))
+    if "docker" not in cfg.skip:
+        if progress:
+            progress.show("checking docker")
+        keep(safe("docker", detect_docker))
     cats.sort(key=lambda c: c.total(), reverse=True)
     return cats, warnings + DENIED.warnings()
 
 
-# ---------------------------------------------------------------- big rocks (view only)
+# ---------------------------------------------------------------- the whole disk (view only)
 
 
+SKIPPABLE = {"apps": "apps and their data", "system": "macOS, system and other users",
+             "docker": "asking Docker what can go", "sizes": "sizing the disk altogether"}
 ROCK_MIN = 100 * MiB          # smaller files and folders are only counted in their parent
 ROCK_SHOW = GiB               # smallest entry in the --rocks printout
-ROCK_PRINT_DEPTH = 4
+ROCK_PRINT_DEPTH = 3
 CHANGE_MIN = 500 * MiB        # smaller changes between reports are not listed
 # Counted as one total: their contents are never listed or saved.
 SENSITIVE = frozenset({".ssh", ".aws", ".gnupg", ".azure", ".kube", "gcloud"})
@@ -1139,6 +1145,7 @@ class Rock:
     size: int                                # allocated bytes, everything inside included
     is_dir: bool = True
     children: List["Rock"] = field(default_factory=list)
+    change: int = 0                          # bytes grown or freed since the report compared with
 
 
 WORKERS = 4                   # folders read at once; more was slower (contention), one is 3x slower
@@ -1263,7 +1270,8 @@ def walk_sizes(root: str, progress: Optional[Progress] = None, keep: int = ROCK_
 
 REPORT_DAYS = 7               # days with a report that are kept
 REPORT_PER_DAY = 3            # the first of the day and the most recent ones
-REPORT_DEPTH = 6
+REPORT_DEPTH = 8
+REPORT_SCOPE = "disk"         # reports of another scope (the earlier home-only ones) aren't compared
 _REPORT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-\d{6}\.json$")
 
 
@@ -1332,10 +1340,15 @@ def load_report(path: str) -> Optional[dict]:
     return data if ok else None
 
 
+def comparable(path: str) -> Optional[dict]:
+    data = load_report(path)
+    return data if data and data.get("scope") == REPORT_SCOPE else None
+
+
 def last_run(rdir: str) -> LastRun:
     """Size, folder count and duration of the newest report's scan."""
     for name in reversed(list_reports(rdir)):
-        data = load_report(os.path.join(rdir, name))
+        data = comparable(os.path.join(rdir, name))
         if data:
             return LastRun(int(data["folders"].get(".", 0)), int(data.get("dirs", 0)),
                            float(data.get("seconds", 0)))
@@ -1348,7 +1361,7 @@ def baseline_report(rdir: str, now: float) -> Optional[dict]:
     today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
     earlier = [n for n in names if _REPORT_RE.match(n).group(1) < today]
     for name in list(reversed(earlier)) + list(reversed(names)):
-        data = load_report(os.path.join(rdir, name))
+        data = comparable(os.path.join(rdir, name))
         if data:
             return data
     return None
@@ -1381,7 +1394,7 @@ def save_report(folders: Dict[str, int], unreadable: int, now: float, rdir: Opti
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         if owner:
             os.fchown(fh.fileno(), *owner)
-        json.dump({"time": now, "as_root": IS_ROOT, "unreadable": unreadable, "dirs": dirs,
+        json.dump({"scope": REPORT_SCOPE, "time": now, "as_root": IS_ROOT, "unreadable": unreadable, "dirs": dirs,
                    "seconds": round(seconds, 1), "folders": folders}, fh)
     prune_reports(rdir)
     return path
@@ -1401,57 +1414,337 @@ def report_changes(old: Dict[str, int], new: Dict[str, int],
     return sorted(out, key=lambda x: (-abs(x[1]), x[0]))
 
 
+# -- the account: every used byte is in one row
+
+
+# home folders that usually hold code
+CODE_DIRS = ("git", "go", "src", "code", "projects", "dev", "Developer", "repos", "work", "workspace")
+APP_DATA_DIRS = ("Application Support", "Caches", "Containers", "Group Containers", "Logs", "HTTPStorages",
+                 "WebKit", "Saved Application State")
+DOCKER_DATA = os.path.join("Library", "Containers", "com.docker.docker")
+_BUNDLE_RE = re.compile(r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$")
+
+
+def volume_root() -> Tuple[str, str]:
+    """(folder to walk, what its paths are called). On macOS your files are all on the Data volume,
+    which is mounted aside and linked into / folder by folder."""
+    data = "/System/Volumes/Data"
+    if IS_MAC and os.path.isdir(data):
+        return data, os.sep
+    return os.sep, os.sep
+
+
 @dataclass
-class Rocks:
-    tree: Rock
-    before: Dict[str, int] = field(default_factory=dict)   # folder sizes of the report compared with
-    since: Optional[float] = None
+class Row:
+    """A part of the disk that reclaim shows and never deletes from."""
+    section: str                       # "view" or "not counted"
+    label: str
+    size: int                          # allocated bytes; -1 = not sized
+    note: str = ""
+    tree: Optional[Rock] = None        # what → opens
+
+
+@dataclass
+class Disk:
+    used: int                                              # bytes in use on the data volume
+    rows: List[Row] = field(default_factory=list)
+    skipped: List[str] = field(default_factory=list)
+    since: Optional[float] = None                          # time of the report compared with
     changes: List[Tuple[str, int]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
 
-def scan_rocks(cfg: Config, progress: Optional[Progress] = None, rdir: Optional[str] = None,
-               now: Optional[float] = None) -> Rocks:
-    """Size the roots. For the home folder, also save a report and compare it with an earlier one."""
+def read_app_info(app: str) -> Tuple[str, str]:
+    """(bundle id, name) from an app's Info.plist: the only file reclaim opens during a scan.
+
+    Nothing else in it is kept, and a plist that is a link to somewhere else is left alone.
+    """
+    plist = os.path.join(app, "Contents", "Info.plist")
+    try:
+        st = os.lstat(plist)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MiB:
+            return "", ""
+        if os.path.realpath(plist) != os.path.join(os.path.realpath(app), "Contents", "Info.plist"):
+            return "", ""
+        fd = os.open(plist, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as fh:
+            data = plistlib.load(fh)
+        bundle, name = data.get("CFBundleIdentifier"), data.get("CFBundleName")
+    except Exception:  # unreadable or malformed: the app just isn't matched
+        return "", ""
+    bundle = bundle if isinstance(bundle, str) and _BUNDLE_RE.match(bundle) else ""
+    return bundle, name if isinstance(name, str) else ""
+
+
+def installed_apps(folders: List[str]) -> List[Tuple[str, str]]:
+    """(folder name without .app, path) of apps in the folders, one level of subfolders included."""
+    apps = []
+    for folder in folders:
+        for e in _subdirs(folder):
+            if e.name.endswith(".app"):
+                apps.append((e.name[:-4], e.path))
+            else:
+                apps += [(x.name[:-4], x.path) for x in _subdirs(e.path) if x.name.endswith(".app")]
+    return apps
+
+
+def _chain(tree: Rock, rel: str) -> List[Rock]:
+    """The nodes from tree down towards rel, as far as the tree goes."""
+    chain = [tree]
+    for part in rel.split(os.sep):
+        node = next((c for c in chain[-1].children if c.name == part), None)
+        if node is None:
+            break
+        chain.append(node)
+    return chain
+
+
+def detach(tree: Rock, rel: str) -> Optional[Rock]:
+    """Take the node at rel out of the tree, sizes of the folders above included."""
+    chain = _chain(tree, rel)
+    if len(chain) != len(rel.split(os.sep)) + 1:
+        return None
+    node = chain[-1]
+    chain[-2].children = [c for c in chain[-2].children if c is not node]
+    for parent in chain[:-1]:
+        parent.size -= node.size
+    return node
+
+
+def carve(tree: Rock, rel: str, size: int) -> None:
+    """Take out what reclaim already lists at rel, so it isn't counted twice."""
+    if detach(tree, rel) is None:  # too small to be in the tree: only the folders above shrink
+        for node in _chain(tree, rel):
+            node.size = max(0, node.size - size)
+
+
+def prune(node: Rock, keep: int) -> None:
+    """Drop entries that became too small to show; their bytes stay counted in the folder."""
+    node.children = sorted((c for c in node.children if c.size >= keep), key=lambda c: (-c.size, c.name))
+    for c in node.children:
+        prune(c, keep)
+
+
+def _group(name: str, nodes: List[Rock]) -> Rock:
+    nodes = sorted(nodes, key=lambda n: (-n.size, n.name))
+    return Rock(name, sum(n.size for n in nodes), children=nodes)
+
+
+def group_apps(tree: Rock, apps: List[Tuple[str, str]], library: str,
+               roots: List[Tuple[str, str]]) -> Rock:
+    """Each app with its bundle and data folders in one entry; the rest of roots as they are.
+
+    Data is matched by bundle id. A folder that only shares the app's name is a guess and says so.
+    """
+    data = []                                              # (folder name, path in tree)
+    for kind in APP_DATA_DIRS:
+        chain = _chain(tree, os.path.join(library, kind))
+        if len(chain) == len(os.path.join(library, kind).split(os.sep)) + 1:
+            data += [(c.name, os.path.join(library, kind, c.name)) for c in chain[-1].children if c.is_dir]
+    info = [(stem, path, *read_app_info(path)) for stem, path in apps]
+    owner: Dict[str, Tuple[int, bool]] = {}                # data path -> (app, guessed)
+    for name, rel in data:
+        low = name.lower()
+        ids = [(len(b), n) for n, (_, _, b, _) in enumerate(info)
+               if b and (low == b.lower() or low.startswith(b.lower() + ".") or low.endswith("." + b.lower()))]
+        if ids:
+            owner[rel] = (max(ids)[1], False)
+            continue
+        named = [n for n, (stem, _, _, title) in enumerate(info) if low in (stem.lower(), title.lower())]
+        if named:
+            owner[rel] = (named[0], True)
+    entries = []
+    for n, (stem, path, _, _) in enumerate(info):
+        parts = []
+        bundle = next((b for b in (detach(tree, os.path.join(base_rel, os.path.relpath(path, base)))
+                                   for base_rel, base in roots
+                                   if path.startswith(base + os.sep)) if b), None)
+        if bundle:
+            bundle.name = "the app itself"
+            parts.append(bundle)
+        guessed = False
+        for rel, (app, guess) in owner.items():
+            node = detach(tree, rel) if app == n else None
+            if node:
+                node.name, guessed = os.path.relpath(rel, library), guessed or guess
+                parts.append(node)
+        if parts:
+            entries.append(_group(stem + (" (by name)" if guessed else ""), parts))
+    for base_rel, base in roots:
+        rest = detach(tree, base_rel)
+        if rest and rest.size > 0:
+            rest.name = f"other in {short(base)}"
+            entries.append(rest)
+    return _group("apps and their data", entries)
+
+
+def _partial(denied: List[Tuple[str, bool]]) -> str:
+    """Note for a row with folders that couldn't be read. denied: (path, blocked by privacy)."""
+    sudo = sum(1 for _, privacy in denied if not privacy)
+    blocked = len(denied) - sudo
+    parts = []
+    if sudo:
+        parts.append(f"{sudo} folder(s) " + ("unreadable" if IS_ROOT else "need sudo"))
+    if blocked:
+        parts.append(f"{blocked} blocked by macOS privacy")
+    return "partial: " + ", ".join(parts) if parts else ""
+
+
+def unseen_row(disk: Disk, cats: List[Category]) -> Row:
+    """What no other row holds, so that the rows add up to what is used."""
+    rest = disk.used - listed_size(cats) - sum(r.size for r in disk.rows if r.size > 0)
+    why = "snapshots, folders that couldn't be read"
+    if disk.skipped:
+        why += ", skipped parts"
+    if rest < 0:
+        why = "APFS clones are counted more than once, so rows add up to more than is used"
+    return Row("not counted", "not visible", max(0, rest), why)
+
+
+def listed_size(cats: List[Category]) -> int:
+    """What the clean-up categories hold. Docker's share is inside its disk image, counted on its own."""
+    return sum(c.total() for c in cats if c.key != "docker")
+
+
+def disk_rows(disk: Disk, cats: List[Category]) -> List[Row]:
+    return disk.rows + [unseen_row(disk, cats)]
+
+
+def _set_changes(node: Rock, before: Dict[str, int], prefix: str = "", level: int = 1) -> None:
+    for c in node.children:
+        if c.is_dir and level <= REPORT_DEPTH:
+            c.change = c.size - before.get(prefix + c.name, 0)
+            _set_changes(c, before, prefix + c.name + "/", level + 1)
+
+
+def scan_disk(cats: List[Category], cfg: Config, progress: Optional[Progress] = None, used: int = 0,
+              rdir: Optional[str] = None, now: Optional[float] = None) -> Disk:
+    """Size the whole data volume, save a report, and split what reclaim can't clean into rows."""
     DENIED.reset()
+    root, logical = volume_root()
     rdir = rdir or report_dir()
+
+    def rel(path: str) -> str:
+        return os.path.relpath(path, logical)
+
+    def physical(path: str) -> str:
+        return os.path.join(root, rel(path))
+
+    apps_dir = os.path.join(logical, "Applications")
+    home_apps = os.path.join(HOME, "Applications")
+    home_library = os.path.join(HOME, "Library")
+    shared = os.path.join(logical, "Library", "Application Support")
+    app_roots = [apps_dir, home_apps, home_library, shared]
+    skip: Set[str] = set()
+    if "apps" in cfg.skip:
+        skip.update(physical(p) for p in app_roots)
+    if "system" in cfg.skip:
+        users = os.path.dirname(HOME)
+        for folder, keep_names in ((logical, {rel(users).split(os.sep)[0], "Applications"}),
+                                   (users, {os.path.basename(HOME)})):
+            base = os.path.join(root, rel(folder)) if folder != logical else root
+            skip.update(e.path for e in _subdirs(base) if e.name not in keep_names)
     if progress:
-        progress.start("sizing", last_run(rdir) if cfg.roots == [HOME] else None)
+        progress.start("sizing", last_run(rdir))
     began = time.monotonic()
-    trees = []
-    for root in cfg.roots:
-        if os.path.isdir(root) and not os.path.islink(root):
-            tree = walk_sizes(root, progress, keep=ROCK_MIN)
-            tree.name = short(root)
-            trees.append(tree)
-    top = trees[0] if len(trees) == 1 else Rock("roots", sum(t.size for t in trees), children=trees)
-    rocks = Rocks(top, warnings=DENIED.warnings())
-    if cfg.roots != [HOME] or not trees:
-        return rocks  # reports of different folders can't be compared
+    tree = walk_sizes(root, progress, keep=ROCK_MIN, skip=skip)
+    tree.name = logical
+    denied = [(logical if p == root else os.path.join(logical, os.path.relpath(p, root)), privacy)
+              for paths, privacy in ((DENIED.no_permission, False), (DENIED.privacy, True)) for p in paths]
+
+    disk = Disk(used or shutil.disk_usage(HOME).total - shutil.disk_usage(HOME).free,
+                skipped=sorted(cfg.skip), warnings=DENIED.warnings())
     now = now or time.time()
-    folders = flatten(top)
-    unreadable = len(DENIED.no_permission) + len(DENIED.privacy)
+    folders = flatten(tree)
     old = baseline_report(rdir, now)
     if old:
-        rocks.before, rocks.since = old["folders"], old["time"]
-        rocks.changes = report_changes(rocks.before, folders)
-        if (old.get("as_root"), old.get("unreadable")) != (IS_ROOT, unreadable):
-            rocks.warnings.append("the earlier report could read a different set of folders (sudo or "
-                                  "privacy settings), so some changes may not be real")
-    try:
-        save_report(folders, unreadable, now, rdir, progress.dirs if progress else 0,
-                    time.monotonic() - began)
-    except OSError as e:
-        rocks.warnings.append(f"size report not saved: {e}")
-    return rocks
+        disk.since = old["time"]
+        disk.changes = report_changes(old["folders"], folders)
+        _set_changes(tree, old["folders"])
+        if (old.get("as_root"), old.get("unreadable")) != (IS_ROOT, len(denied)):
+            disk.warnings.append("the earlier report could read a different set of folders (sudo or "
+                                 "privacy settings), so some changes may not be real")
+    if cfg.skip & {"apps", "system"}:
+        disk.changes, disk.since = [], None               # a skipped part would look like it was freed
+    else:
+        try:
+            save_report(folders, len(denied), now, rdir, progress.dirs if progress else 0,
+                        time.monotonic() - began)
+        except OSError as e:
+            disk.warnings.append(f"size report not saved: {e}")
+
+    # take what the categories list out of the tree, deepest first
+    places: Dict[str, int] = {}
+    for c in cats:
+        if c.key == "docker":
+            continue
+        for i in c.items:
+            place = i.covers or i.path
+            if place and i.size > 0 and is_under(place, [logical]) and not is_under(physical(place), list(skip)):
+                places[place] = places.get(place, 0) + i.size
+    for place in sorted(places, key=lambda p: -p.count(os.sep)):
+        carve(tree, rel(place), places[place])
+    prune(tree, ROCK_MIN)
+
+    docker = detach(tree, rel(os.path.join(HOME, DOCKER_DATA)))
+    home_rel = rel(HOME)
+    if "apps" in cfg.skip:
+        apps = None
+    else:
+        apps = group_apps(tree, installed_apps([apps_dir, home_apps]), rel(home_library),
+                          [(rel(p), p) for p in app_roots])
+    code = []
+    for name in CODE_DIRS:
+        node = detach(tree, os.path.join(home_rel, name))
+        if node:
+            node.name = "~/" + name
+            code.append(node)
+    home = detach(tree, home_rel)
+
+    def inside(path: str, dirs: List[str]) -> bool:
+        return is_under(path, dirs)
+
+    areas = {
+        "docker": [os.path.join(HOME, DOCKER_DATA)],
+        "apps": app_roots,
+        "code": [os.path.join(HOME, n) for n in CODE_DIRS],
+        "home": [HOME],
+    }
+    notes: Dict[str, List[Tuple[str, bool]]] = {}
+    for path, privacy in denied:
+        area = next((a for a, dirs in areas.items() if inside(path, dirs)), "system")
+        notes.setdefault(area, []).append((path, privacy))
+
+    def view(area: str, label: str, node: Optional[Rock]) -> None:
+        if area in cfg.skip:
+            disk.rows.append(Row("view", label, -1, f"skipped: --skip {area}"))
+        elif node is not None and node.size > 0:
+            disk.rows.append(Row("view", label, node.size, _partial(notes.get(area, [])), node))
+
+    view("apps", "apps and their data", apps)
+    view("code", "code", _group("code", code) if code else None)
+    view("home", "other files in home", home)
+    view("system", "macOS, system and other users", tree)
+    if docker is not None:
+        running = any(c.key == "docker" for c in cats)
+        if running:
+            disk.rows.append(Row("view", "docker", docker.size,
+                                 "disk image; clean what's unused in the docker category", docker))
+        else:
+            why = "--skip docker" if "docker" in cfg.skip else "Docker is not running"
+            disk.rows.append(Row("not counted", "docker", docker.size,
+                                 f"skipped: {why} (size of its disk image)", docker))
+    return disk
 
 
 def signed(n: int) -> str:
     return ("+" if n >= 0 else "-") + human(abs(n))
 
 
-def rocks_lines(rocks: Rocks, limit: int = 10, depth: int = ROCK_PRINT_DEPTH) -> List[str]:
-    lines = [f"big rocks   {human(rocks.tree.size)} in {rocks.tree.name}   (view only, sizes from metadata)"]
+def disk_lines(disk: Disk, cats: List[Category], limit: int = 10, depth: int = ROCK_PRINT_DEPTH) -> List[str]:
+    lines = [f"the whole disk   {human(disk.used)} used   (sizes from metadata)"]
+    if cats:
+        lines.append(f"  {human(listed_size(cats)):>8}  can be cleaned or reviewed (the categories)")
 
     def add(node: Rock, level: int) -> None:
         big = [c for c in node.children if c.size >= ROCK_SHOW]
@@ -1463,37 +1756,47 @@ def rocks_lines(rocks: Rocks, limit: int = 10, depth: int = ROCK_PRINT_DEPTH) ->
         if len(big) > len(shown):
             lines.append(f"  {'':>8}  {'  ' * level}... {len(big) - len(shown)} more")
 
-    add(rocks.tree, 0)
-    if rocks.since:
-        lines += ["", f"changed since {datetime.fromtimestamp(rocks.since).strftime('%Y-%m-%d %H:%M')}"]
-        shown_changes = rocks.changes if limit == 0 else rocks.changes[:limit * 2]
-        lines += [f"  {signed(d):>9}  {name}/" for name, d in shown_changes]
-        if not rocks.changes:
+    section = ""
+    for row in disk_rows(disk, cats):
+        if row.section != section:
+            section = row.section
+            lines.append("view only" if section == "view" else "not counted above")
+        size = human(row.size) if row.size >= 0 else "n/a"
+        lines.append(f"  {size:>8}  {row.label}" + (f"   ({row.note})" if row.note else ""))
+        if row.tree and row.section == "view":
+            add(row.tree, 1)
+    if disk.since:
+        lines += ["", f"changed since {datetime.fromtimestamp(disk.since).strftime('%Y-%m-%d %H:%M')}"]
+        shown_changes = disk.changes if limit == 0 else disk.changes[:limit * 2]
+        lines += [f"  {signed(d):>9}  {short(os.path.join(volume_root()[1], name))}/" for name, d in shown_changes]
+        if not disk.changes:
             lines.append(f"  nothing by {human(CHANGE_MIN)} or more")
-        elif len(rocks.changes) > len(shown_changes):
-            lines.append(f"  ... {len(rocks.changes) - len(shown_changes)} more")
+        elif len(disk.changes) > len(shown_changes):
+            lines.append(f"  ... {len(disk.changes) - len(shown_changes)} more")
     return lines
 
 
-def rocks_note(rocks: Rocks) -> str:
+def disk_note(disk: Disk) -> str:
     """One line for the picker: what changed most."""
-    if not rocks.since:
-        return "b: big rocks (changes show from the next run on)"
-    when = datetime.fromtimestamp(rocks.since).strftime("%m-%d %H:%M")
-    if not rocks.changes:
-        return f"b: big rocks (nothing changed by {human(CHANGE_MIN)} or more since {when})"
-    name, d = rocks.changes[0]
-    more = f", {len(rocks.changes) - 1} more" if len(rocks.changes) > 1 else ""
-    return f"since {when}: {signed(d)} {name}/{more}  (b: big rocks)"
+    if not disk.since:
+        return ""
+    when = datetime.fromtimestamp(disk.since).strftime("%m-%d %H:%M")
+    if not disk.changes:
+        return f"nothing changed by {human(CHANGE_MIN)} or more since {when}"
+    name, d = disk.changes[0]
+    more = f", {len(disk.changes) - 1} more" if len(disk.changes) > 1 else ""
+    return f"since {when}: {signed(d)} {short(os.path.join(volume_root()[1], name))}/{more}"
 
 
-def rocks_json(rocks: Rocks) -> dict:
+def disk_json(disk: Disk, cats: List[Category]) -> dict:
     return {
-        "version": __version__,
-        "tree": asdict(rocks.tree),
-        "since": rocks.since,
-        "changes": [{"folder": name, "bytes": d} for name, d in rocks.changes],
-        "warnings": rocks.warnings,
+        "used": disk.used,
+        "listed": listed_size(cats),
+        "rows": [asdict(row) for row in disk_rows(disk, cats)],
+        "skipped": disk.skipped,
+        "since": disk.since,
+        "changes": [{"folder": name, "bytes": d} for name, d in disk.changes],
+        "warnings": disk.warnings,
     }
 
 
@@ -1593,14 +1896,14 @@ def headline() -> str:
 
 
 def print_report(cats: List[Category], limit: int, out=None, space: Optional[Space] = None,
-                 rocks: Optional[Rocks] = None) -> None:
+                 disk: Optional[Disk] = None) -> None:
     out = out or sys.stdout
     now = time.time()
     print(headline() + "\n", file=out)
     if space:
         print("\n".join(space_lines(space, now)) + "\n", file=out)
-    if rocks:
-        print("\n".join(rocks_lines(rocks, limit)) + "\n", file=out)
+    if disk:
+        print("\n".join(disk_lines(disk, cats, limit, depth=2)) + "\n", file=out)
     if not cats:
         print("nothing found to reclaim", file=out)
         return
@@ -1624,13 +1927,13 @@ def print_report(cats: List[Category], limit: int, out=None, space: Optional[Spa
 
 
 def report_json(cats: List[Category], warnings: List[str], space: Optional[Space] = None,
-                rocks: Optional[Rocks] = None) -> dict:
+                disk: Optional[Disk] = None) -> dict:
     du = shutil.disk_usage(HOME)
     return {
         "version": __version__,
         "disk": {"total": du.total, "free": du.free},
         "space": asdict(space) if space else None,
-        "rocks": rocks_json(rocks) if rocks else None,
+        "disk_account": disk_json(disk, cats) if disk else None,
         "categories": [{
             "key": c.key, "title": c.title, "hint": c.hint, "total": c.total(),
             "items": [{
@@ -1645,9 +1948,9 @@ def report_json(cats: List[Category], warnings: List[str], space: Optional[Space
 # ---------------------------------------------------------------- picker (curses)
 
 
-KEYS_MAIN = "space pick  a all  → open  c clean  i disk  b sizes  q quit"
+KEYS_MAIN = "space pick  a all  → open  c clean  i disk  q quit"
 KEYS_CAT = "↑↓ move  space toggle  a all  s sort  ← back  c clean  q quit"
-KEYS_ROCKS = "↑↓ move  → open  ← back  q close   (view only)"
+KEYS_VIEW = "↑↓ move  → open  ← back  q close   (view only)"
 SORTS = ("size", "age", "name")
 
 
@@ -1675,22 +1978,6 @@ def toggle_category(c: Category) -> str:
     return ""
 
 
-class ScreenProgress(Progress):
-    """Scan progress drawn on the picker's message line."""
-
-    def __init__(self, scr) -> None:
-        super().__init__(enabled=True)
-        self.scr, self.hint = scr, "Ctrl-C cancels"
-
-    def emit(self, line: str, bar: str) -> None:
-        h, w = self.scr.getmaxyx()
-        try:
-            self.scr.addnstr(h - 2, 0, (" " + line).ljust(w - 1), w - 1)
-        except curses.error:
-            pass
-        self.scr.refresh()
-
-
 def fit(text: str, width: int) -> str:
     """Shorten text to width, keeping the end (paths are most telling at the end)."""
     if width <= 1:
@@ -1700,17 +1987,17 @@ def fit(text: str, width: int) -> str:
 
 class Tui:
     def __init__(self, scr, cats: List[Category], cfg: Config, space: Optional[Space] = None,
-                 rocks: Optional[Rocks] = None) -> None:
+                 disk: Optional[Disk] = None) -> None:
         self.scr, self.cats, self.cfg, self.space = scr, cats, cfg, space
         self.cat: Optional[Category] = None
         self.main_pos = self.item_pos = self.top = 0
         self.sort = "size"
         self.msg = (f"swap {human(space.swap_used)} in use, a reboot frees it  (i: where the space is)"
                     if space and space.swap_high else "")
-        if rocks:
-            self.msg = " · ".join(x for x in (rocks_note(rocks), self.msg) if x)
+        if disk:
+            self.msg = " · ".join(x for x in (disk_note(disk), self.msg) if x)
         self.log: List[Result] = []
-        self.rocks = rocks
+        self.disk = disk
         try:
             curses.curs_set(0)
         except curses.error:
@@ -1734,7 +2021,9 @@ class Tui:
     # -- state
 
     def rows(self) -> list:
-        return self.cat.items if self.cat else self.cats
+        if self.cat:
+            return self.cat.items
+        return self.cats + (disk_rows(self.disk, self.cats) if self.disk else [])
 
     def get_pos(self) -> int:
         return self.item_pos if self.cat else self.main_pos
@@ -1795,7 +2084,28 @@ class Tui:
         row = rows[self.get_pos()]
         if self.cat:
             return f"{row.status}: {row.note}  ·  {row.action()}" if row.note else f"{row.status}: {row.action()}"
+        if isinstance(row, Row):
+            return ("→ opens it; view only" if row.tree else row.note) or "view only"
         return row.hint
+
+    def view_line(self, row: Row) -> Tuple[str, int]:
+        size = human(row.size) if row.size >= 0 else "n/a"
+        return f"     {row.label:<30.30} {'':>5}  {size:>8}   {row.note}", 0
+
+    def lines(self, rows: list) -> List[Tuple[Optional[int], str]]:
+        """Screen lines of the list: rows by number, with headings on the main screen."""
+        if self.cat or not self.disk:
+            return [(n, "") for n in range(len(rows))]
+        out: List[Tuple[Optional[int], str]] = []
+        section = ""
+        for n, row in enumerate(rows):
+            kind = row.section if isinstance(row, Row) else "clean"
+            if kind != section:
+                section = kind
+                out.append((None, {"clean": "CAN CLEAN", "view": "VIEW ONLY",
+                                   "not counted": "NOT COUNTED ABOVE"}[kind]))
+            out.append((n, ""))
+        return out
 
     def draw(self) -> None:
         scr = self.scr
@@ -1812,24 +2122,36 @@ class Tui:
             self.put(1, 1, f"{self.cat.title}   sorted by {self.sort}", curses.A_BOLD)
             self.put(2, 1, fit(self.cat.hint, w - 2), curses.A_DIM)
         else:
-            self.put(1, 1, "what can go", curses.A_BOLD)
+            used = f"{human(self.disk.used)} used on this disk" if self.disk else "what can go"
+            self.put(1, 1, used, curses.A_BOLD)
             self.put(2, 1, fit("space on a category selects its safe items; review items are picked inside it",
                                w - 2), curses.A_DIM)
         rows, lh, pos = self.rows(), self.list_height(), self.get_pos()
-        if pos < self.top:
-            self.top = pos
-        elif pos >= self.top + lh:
-            self.top = pos - lh + 1
-        self.top = max(0, min(self.top, max(0, len(rows) - lh)))
-        if len(rows) > lh:
-            span = f"{self.top + 1}-{min(len(rows), self.top + lh)} of {len(rows)}"
+        lines = self.lines(rows)                           # (row number or None, text)
+        at = next((n for n, (i, _) in enumerate(lines) if i == pos), 0)
+        if at < self.top:
+            self.top = at
+        elif at >= self.top + lh:
+            self.top = at - lh + 1
+        if pos == 0:
+            self.top = 0                                   # keep the first heading in view
+        self.top = max(0, min(self.top, max(0, len(lines) - lh)))
+        if len(lines) > lh:
+            span = f"{pos + 1} of {len(rows)}"
             self.put(1, max(1, w - len(span) - 2), span, curses.A_DIM)
         if not rows:
             self.put(3, 2, "nothing left here", curses.A_DIM)
         now = time.time()
-        for n, row in enumerate(rows[self.top:self.top + lh]):
-            text, attr = self.item_line(row, w, now) if self.cat else self.cat_line(row)
-            if self.top + n == pos:
+        for n, (i, title) in enumerate(lines[self.top:self.top + lh]):
+            if i is None:
+                self.put(3 + n, 1, title, curses.A_BOLD | curses.A_DIM)
+                continue
+            row = rows[i]
+            if self.cat:
+                text, attr = self.item_line(row, w, now)
+            else:
+                text, attr = self.view_line(row) if isinstance(row, Row) else self.cat_line(row)
+            if i == pos:
                 attr |= curses.A_REVERSE
             self.put(3 + n, 0, text.ljust(w), attr)
         self.put(h - 3, 0, "─" * w, curses.A_DIM)
@@ -1872,6 +2194,9 @@ class Tui:
         if not rows:
             return
         row = rows[self.get_pos()]
+        if isinstance(row, Row):
+            self.msg = "view only: reclaim never deletes anything here"
+            return
         if not self.cat:
             self.toggle_category(row)
             return
@@ -1909,9 +2234,17 @@ class Tui:
             self.set_pos(next(n for n, i in enumerate(self.cat.items) if i is cur))
 
     def open(self) -> None:
-        if self.cat or not self.cats:
+        rows = self.rows()
+        if self.cat or not rows:
             return
-        self.cat = self.cats[self.main_pos]
+        row = rows[self.main_pos]
+        if isinstance(row, Row):
+            if row.tree:
+                self.browse(row)
+            else:
+                self.msg = row.note
+            return
+        self.cat = row
         self.item_pos = self.top = 0
         self.apply_sort()
 
@@ -1946,7 +2279,10 @@ class Tui:
             return
         before = shutil.disk_usage(HOME).free
         results = execute(sel, self.cfg, self.progress)
-        self.rocks = None  # sizes changed
+        if self.disk:  # keep the account adding up: what was listed is now gone from the disk
+            gone = {id(x.item) for x in results if x.ok}
+            self.disk.used -= sum(sum_size([i for i in c.items if id(i) in gone])
+                                  for c in self.cats if c.key != "docker")
         after = shutil.disk_usage(HOME).free
         self.log += results
         done = {id(x.item) for x in results if x.ok}
@@ -1973,8 +2309,8 @@ class Tui:
         lines = space_lines(self.space)
         self.dialog(lines[0], [x[2:] for x in lines[1:]], "any key to continue")
 
-    def draw_rocks(self, path: List[Rock], pos: int, top: int) -> int:
-        """One folder of the size tree. Returns the first visible row."""
+    def draw_tree(self, path: List[Rock], title: str, pos: int, top: int) -> int:
+        """One folder of a view-only tree. Returns the first visible row."""
         scr, node = self.scr, path[-1]
         scr.erase()
         h, w = scr.getmaxyx()
@@ -1983,48 +2319,32 @@ class Tui:
             top = pos
         elif pos >= top + lh:
             top = pos - lh + 1
-        rel = "/".join(n.name for n in path[1:])
-        self.put(0, 0, f" big rocks   {human(node.size)}".ljust(w), curses.A_REVERSE | curses.A_BOLD)
-        self.put(1, 1, fit(path[0].name + ("/" + rel if rel else ""), w - 2), curses.A_BOLD)
-        since = self.rocks.since if self.rocks else None
+        self.put(0, 0, f" {title}   {human(node.size)}".ljust(w), curses.A_REVERSE | curses.A_BOLD)
+        self.put(1, 1, fit(" › ".join([title] + [n.name for n in path[1:]]), w - 2), curses.A_BOLD)
+        since = self.disk.since if self.disk else None
         note = (f"change since {datetime.fromtimestamp(since).strftime('%m-%d %H:%M')}" if since
                 else "changes show from the next saved report on")
         self.put(2, 1, fit(note, w - 2), curses.A_DIM)
         if not node.children:
             self.put(3, 2, f"nothing inside of {human(ROCK_MIN)} or more (or contents not listed)", curses.A_DIM)
-        before = self.rocks.before if self.rocks else {}
         for n, c in enumerate(node.children[top:top + lh]):
-            key = (rel + "/" if rel else "") + c.name
-            change = ""
-            if before and c.is_dir and len(path) <= REPORT_DEPTH:
-                d = c.size - before.get(key, 0)
-                if abs(d) >= CHANGE_MIN:
-                    change = signed(d)
+            change = signed(c.change) if abs(c.change) >= CHANGE_MIN else ""
             text = f" {human(c.size):>8} {change:>9}  " + c.name + ("/" if c.is_dir else "")
             self.put(3 + n, 0, text.ljust(w), curses.A_REVERSE if top + n == pos else 0)
         rest = node.size - sum(c.size for c in node.children)
         self.put(h - 3, 0, "─" * w, curses.A_DIM)
-        self.put(h - 2, 1, fit(f"{human(rest)} here in smaller files and folders", w - 2))
-        self.put(h - 1, 1, KEYS_ROCKS, curses.A_DIM)
+        self.put(h - 2, 1, fit(f"{human(max(0, rest))} here in smaller files and folders", w - 2))
+        self.put(h - 1, 1, KEYS_VIEW, curses.A_DIM)
         scr.refresh()
         return top
 
-    def show_rocks(self) -> None:
-        if self.rocks is None:
-            self.draw()
-            try:
-                self.rocks = scan_rocks(self.cfg, ScreenProgress(self.scr))
-            except KeyboardInterrupt:
-                self.msg = "size scan cancelled"
-                return
-            if self.rocks.warnings:
-                self.dialog("sizes may be incomplete", self.rocks.warnings, "any key to continue")
-        path, stack, pos, top = [self.rocks.tree], [], 0, 0
+    def browse(self, row: Row) -> None:
+        path, stack, pos, top = [row.tree], [], 0, 0
         while True:
-            top = self.draw_rocks(path, pos, top)
+            top = self.draw_tree(path, row.label, pos, top)
             k = self.scr.getch()
             n = len(path[-1].children)
-            if k in (ord("q"), ord("Q"), ord("b")):
+            if k in (ord("q"), ord("Q")):
                 return
             elif k in (curses.KEY_UP, ord("k")):
                 pos -= 1
@@ -2082,18 +2402,16 @@ class Tui:
                 self.clean()
             elif k == ord("i"):
                 self.show_space()
-            elif k == ord("b"):
-                self.show_rocks()
 
 
 def run_tui(cats: List[Category], cfg: Config, space: Optional[Space] = None,
-            rocks: Optional[Rocks] = None) -> List[Result]:
+            disk: Optional[Disk] = None) -> List[Result]:
     os.environ.setdefault("ESCDELAY", "25")  # Esc goes back without a 1 s pause
     locale.setlocale(locale.LC_ALL, "")
     log: List[Result] = []
 
     def body(scr) -> None:
-        tui = Tui(scr, cats, cfg, space, rocks)
+        tui = Tui(scr, cats, cfg, space, disk)
         try:
             tui.loop()
         finally:
@@ -2139,9 +2457,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--no-big-files", action="store_true", help="skip the big-file listing")
     p.add_argument("--dry-run", action="store_true", help="scan and print a report; never deletes")
     p.add_argument("--rocks", action="store_true",
-                   help="only the largest folders and what changed since the last report; never deletes")
-    p.add_argument("--no-rocks", action="store_true",
-                   help="skip sizing the whole home folder (faster; no report is saved)")
+                   help="only size the disk and show what changed since the last report; never deletes")
+    p.add_argument("--skip", action="append", default=[], metavar="PARTS",
+                   help="leave parts out, comma separated: " + ", ".join(SKIPPABLE))
     p.add_argument("--json", action="store_true", help="with --dry-run or --rocks: print JSON")
     p.add_argument("--limit", type=int, default=10, metavar="N",
                    help="with --dry-run or --rocks: rows per category or folder (0 = all, default 10)")
@@ -2149,8 +2467,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     args = p.parse_args(argv)
     if args.json and not (args.dry_run or args.rocks):
         p.error("--json needs --dry-run or --rocks")
-    if args.rocks and args.no_rocks:
-        p.error("--rocks and --no-rocks exclude each other")
+    args.skip = {x for value in args.skip for x in value.split(",") if x}
+    if args.skip - set(SKIPPABLE):
+        p.error(f"--skip takes {', '.join(SKIPPABLE)}")
+    if args.rocks and "sizes" in args.skip:
+        p.error("--rocks is the sizes; it can't skip them")
     if args.limit < 0:
         p.error("--limit must be >= 0")
     if args.older_than < 0:
@@ -2165,24 +2486,34 @@ def make_config(args: argparse.Namespace) -> Config:
         roots=[norm(r) for r in (args.root or [HOME])],
         older_than=float(args.older_than),
         big_file=0 if args.no_big_files else int(args.big_file_gb * GiB),
+        skip=set(args.skip),
     )
+
+
+def data_used(space: Optional[Space]) -> int:
+    """Bytes in use on the volume with your files; 0 when unknown."""
+    return next((size for label, size, _ in space.groups if label == "data"), 0) if space else 0
 
 
 def run_rocks(args: argparse.Namespace, cfg: Config) -> int:
     progress = Progress(enabled=sys.stderr.isatty() and not args.json)
     try:
-        rocks = scan_rocks(cfg, progress)
+        try:
+            space = space_overview()
+        except Exception:
+            space = None
+        disk = scan_disk([], cfg, progress, used=data_used(space))
     except KeyboardInterrupt:
         progress.done()
         return 130
     progress.done()
     if args.json:
-        json.dump(rocks_json(rocks), sys.stdout, indent=2)
+        json.dump(disk_json(disk, []), sys.stdout, indent=2)
         print()
         return 0
     print(headline() + "\n")
-    print("\n".join(rocks_lines(rocks, args.limit)))
-    for w in rocks.warnings:
+    print("\n".join(disk_lines(disk, [], args.limit)))
+    for w in disk.warnings:
         print(f"warning: {w}", file=sys.stderr)
     return 0
 
@@ -2217,12 +2548,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             rest = sys.argv[1:] if argv is None else list(argv)
             os.execvp("sudo", ["sudo", sys.executable, os.path.realpath(__file__)] + rest)
 
-    rocks = None
-    if not args.no_rocks:
+    disk = None
+    if "sizes" not in cfg.skip:
         progress.hint = "Ctrl-C skips"
         try:
-            rocks = scan_rocks(cfg, progress)
-            warnings += [f"sizes: {w}" for w in rocks.warnings if w not in warnings]
+            disk = scan_disk(cats, cfg, progress, used=data_used(space))
+            warnings += [f"sizes: {w}" for w in disk.warnings if w not in warnings]
         except KeyboardInterrupt:
             warnings.append("size scan skipped; no report saved")
         except Exception as e:  # sizes are extra too
@@ -2230,11 +2561,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         progress.done()
 
     if args.json:
-        json.dump(report_json(cats, warnings, space, rocks), sys.stdout, indent=2)
+        json.dump(report_json(cats, warnings, space, disk), sys.stdout, indent=2)
         print()
         return 0
     if args.dry_run:
-        print_report(cats, args.limit, space=space, rocks=rocks)
+        print_report(cats, args.limit, space=space, disk=disk)
         for w in warnings:
             print(f"warning: {w}", file=sys.stderr)
         return 0
@@ -2242,12 +2573,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not cats:
         if space:
             print("\n".join(space_lines(space)) + "\n")
-        if rocks:
-            print("\n".join(rocks_lines(rocks, args.limit)) + "\n")
+        if disk:
+            print("\n".join(disk_lines(disk, cats, args.limit)) + "\n")
         print("nothing found to reclaim")
         return 0
     try:
-        log = run_tui(cats, cfg, space, rocks)
+        log = run_tui(cats, cfg, space, disk)
     except KeyboardInterrupt:
         return 130
     if log:
