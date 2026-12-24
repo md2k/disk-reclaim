@@ -416,6 +416,73 @@ class RockTests(Base):
         self.assertFalse(os.path.exists(rdir))
 
 
+class DefaultSizingTests(Base):
+    def run_main(self, argv, scan_rocks=None):
+        out, err = io.StringIO(), io.StringIO()
+        patches = [mock.patch.object(r, "scan", lambda cfg, progress=None: ([], [])),
+                   mock.patch.object(r, "space_overview", lambda: None),
+                   mock.patch("sys.stdout", out), mock.patch("sys.stderr", err)]
+        if scan_rocks:
+            patches.append(mock.patch.object(r, "scan_rocks", scan_rocks))
+        for p in patches:
+            p.start()
+        try:
+            code = r.main(argv + ["--root", self.root])
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_sizes_are_part_of_a_normal_run(self):
+        code, out, _ = self.run_main(["--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("big rocks", out)
+        _, out, _ = self.run_main(["--dry-run", "--json"])
+        self.assertIsNotNone(json.loads(out)["rocks"])
+
+    def test_no_rocks_skips_sizing(self):
+        def never(*a, **kw):
+            raise AssertionError("sized anyway")
+        code, out, _ = self.run_main(["--dry-run", "--no-rocks"], never)
+        self.assertEqual(code, 0)
+        self.assertNotIn("big rocks", out)
+
+    def test_ctrl_c_skips_sizing_and_goes_on(self):
+        def interrupted(*a, **kw):
+            raise KeyboardInterrupt
+        code, out, err = self.run_main(["--dry-run"], interrupted)
+        self.assertEqual(code, 0)
+        self.assertIn("nothing found", out)
+        self.assertIn("size scan skipped", err)
+
+    def test_bar(self):
+        self.assertEqual(r.bar_cells(0.5, 0, width=8, fancy=False), "####----")
+        self.assertEqual(r.bar_cells(7, 0, width=4, fancy=False), "####")
+        slide = [r.bar_cells(None, n, width=8, fancy=False) for n in range(13)]
+        self.assertEqual({(len(s), s.count("#")) for s in slide}, {(8, 2)})
+        self.assertEqual(slide[0], slide[12])
+
+    def test_progress_line_estimates_from_the_last_report(self):
+        rdir = self.p("reports")
+        self.assertEqual(r.last_total(rdir), 0)
+        r.save_report({".": 4 * r.GiB}, 0, time.time(), rdir)
+        self.assertEqual(r.last_total(rdir), 4 * r.GiB)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            progress = r.Progress(enabled=True)
+            progress.start("sizing", r.last_total(rdir))
+            progress.bytes = r.GiB
+            progress.tick("/x/y")
+        self.assertIn("25%", err.getvalue())
+
+    def test_picker_note(self):
+        tree = r.Rock("~", 0)
+        self.assertIn("next run", r.rocks_note(r.Rocks(tree)))
+        self.assertIn("nothing changed", r.rocks_note(r.Rocks(tree, since=time.time())))
+        note = r.rocks_note(r.Rocks(tree, since=time.time(), changes=[("a/b", r.GiB), ("c", -r.GiB)]))
+        self.assertIn("+1.0G a/b/, 1 more", note)
+
+
 class PrivacyTests(Base):
     def test_scans_never_open_a_file(self):
         for parts in (("proj", ".terraform", "f"), ("lm", "pub", "m", "w"), ("hub", "models--a--b", "w"),
