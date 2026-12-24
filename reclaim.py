@@ -14,11 +14,13 @@ import json
 import locale
 import os
 import plistlib
+import queue
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -326,7 +328,7 @@ class Progress:
         self.label, self.last = label, last or LastRun()
         self.dirs = self.bytes = self.frame = 0
         self.began = time.monotonic()
-        self._last = 0.0
+        self._last = float("-inf")     # the clock can start near zero: always draw the first line
 
     def _due(self) -> bool:
         now = time.monotonic()
@@ -338,6 +340,14 @@ class Progress:
 
     def tick(self, path: str) -> None:
         self.dirs += 1
+        self._render(path)
+
+    def update(self, dirs: int, size: int, path: str) -> None:
+        """For scans that count in other threads; call from the main thread."""
+        self.dirs, self.bytes = dirs, size
+        self._render(path)
+
+    def _render(self, path: str) -> None:
         if not self._due():
             return
         took = time.monotonic() - self.began
@@ -1131,56 +1141,121 @@ class Rock:
     children: List["Rock"] = field(default_factory=list)
 
 
-def walk_sizes(root: str, progress: Optional[Progress] = None, keep: int = ROCK_MIN) -> Rock:
-    """Size every folder under root from file system metadata. No file is ever opened.
+WORKERS = 4                   # folders read at once; more was slower (contention), one is 3x slower
 
-    Entries of at least keep bytes stay in the tree; smaller ones only add to their parent.
-    """
-    root_dev = os.lstat(root).st_dev
-    linked: Set[Tuple[int, int]] = set()
 
-    def walk(path: str, name: str, own: int) -> Rock:
-        node = Rock(name, own)
+class _Walk:
+    """State shared by the threads that size one tree. Threads only read; the caller draws."""
+
+    def __init__(self, root_dev: int, keep: int, skip: Set[str]) -> None:
+        self.dev, self.keep, self.skip = root_dev, keep, skip
+        self.todo: "queue.LifoQueue" = queue.LifoQueue()
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.stop = False
+        self.pending = self.dirs = self.bytes = 0
+        self.path = ""
+        self.linked: Set[Tuple[int, int]] = set()
+        self.nodes: List[Tuple[Rock, Optional[Rock]]] = []   # (folder, its parent), parents first
+        self.error: Optional[BaseException] = None
+
+    def add(self, path: str, node: Rock, parent: Optional[Rock]) -> None:
+        with self.lock:
+            self.pending += 1
+            self.nodes.append((node, parent))
+        self.todo.put((path, node))
+
+    def read(self, path: str, node: Rock) -> None:
         try:
             with os.scandir(path) as it:
                 entries = list(it)
         except OSError as err:
             DENIED.note(path, err)
-            return node
-        if progress:
-            progress.bytes += own
-            progress.tick(path)
+            return
+        size = node.size
         for e in entries:
             try:
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 continue
             if stat.S_ISDIR(st.st_mode):
-                if st.st_dev != root_dev:
-                    continue  # another file system
+                if st.st_dev != self.dev or e.path in self.skip:
+                    continue  # another file system, or left out on request
                 if getattr(st, "st_flags", 0) & SF_DATALESS:
                     node.size += _alloc(st)
                     continue
-                child = walk(e.path, e.name, _alloc(st))
-            else:
-                if st.st_nlink > 1:
+                self.add(e.path, Rock(e.name, _alloc(st)), node)
+                continue
+            if st.st_nlink > 1:
+                with self.lock:
                     key = (st.st_dev, st.st_ino)
-                    if key in linked:
+                    if key in self.linked:
                         continue
-                    linked.add(key)
-                child = Rock(e.name, _alloc(st), False)
-                if progress:
-                    progress.bytes += child.size
-            node.size += child.size
-            if child.size >= keep:
-                node.children.append(child)
-        if name in SENSITIVE or PACKAGE_RE.search(name):
-            node.children = []
-        node.children.sort(key=lambda c: c.size, reverse=True)
-        return node
+                    self.linked.add(key)
+            used = _alloc(st)
+            node.size += used
+            if used >= self.keep:
+                node.children.append(Rock(e.name, used, False))
+        with self.lock:
+            self.dirs += 1
+            self.bytes += node.size
+            self.path = path
 
+    def work(self) -> None:
+        while True:
+            item = self.todo.get()
+            if item is None:
+                return
+            try:
+                if not self.stop:
+                    self.read(*item)
+            except BaseException as e:  # hand it to the caller; a lost count would hang the scan
+                self.error, self.stop = e, True
+            finally:
+                with self.lock:
+                    self.pending -= 1
+                    if not self.pending:
+                        self.done.set()
+
+
+def walk_sizes(root: str, progress: Optional[Progress] = None, keep: int = ROCK_MIN,
+               skip: Optional[Set[str]] = None, workers: int = WORKERS) -> Rock:
+    """Size every folder under root from file system metadata. No file is ever opened.
+
+    Entries of at least keep bytes stay in the tree; smaller ones only add to their parent.
+    Folders in skip are not entered.
+    """
     st = os.lstat(root)
-    return walk(root, os.path.basename(root), _alloc(st))
+    walk = _Walk(st.st_dev, keep, skip or set())
+    top = Rock(os.path.basename(root), _alloc(st))
+    walk.add(root, top, None)
+    threads = [threading.Thread(target=walk.work, daemon=True) for _ in range(max(1, workers))]
+    for t in threads:
+        t.start()
+    try:
+        while not walk.done.wait(0.1):
+            if progress:
+                progress.update(walk.dirs, walk.bytes, short(walk.path))
+    finally:
+        walk.stop = True      # on Ctrl-C the workers drain the queue without reading
+        for _ in threads:
+            walk.todo.put(None)
+    for t in threads:
+        t.join()
+    if walk.error:
+        raise walk.error
+    if progress:
+        progress.dirs, progress.bytes = walk.dirs, walk.bytes
+    # children were added after their parents, so going backwards completes each folder before its parent
+    for node, parent in reversed(walk.nodes):
+        if node.name in SENSITIVE or PACKAGE_RE.search(node.name):
+            node.children = []
+        node.children.sort(key=lambda c: (-c.size, c.name))
+        if parent is not None:
+            parent.size += node.size
+            if node.size >= keep:
+                parent.children.append(node)
+    return top
 
 
 # -- saved size reports, to see what grew

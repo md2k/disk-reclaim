@@ -347,6 +347,44 @@ class RockTests(Base):
         self.assertEqual(r.dir_usage(self.p("home"))[0], tree.size)
         self.assertEqual(sorted(r.flatten(tree)), [".", ".cache", ".cache/models"])  # no file names
 
+    def test_parallel_walk_matches_a_single_worker(self):
+        for a in range(6):
+            for b in range(6):
+                mkfile(self.p("home", f"a{a}", f"b{b}", "c", "f"), (a + b) * 4096)
+        one = r.walk_sizes(self.p("home"), keep=1, workers=1)
+        many = r.walk_sizes(self.p("home"), keep=1, workers=8)
+        self.assertEqual(one, many)
+        self.assertEqual(many.size, r.dir_usage(self.p("home"))[0])
+
+    def test_skipped_folders_are_not_entered(self):
+        mkfile(self.p("home", "in", "f"), 2 * r.MiB)
+        mkfile(self.p("home", "out", "f"), 2 * r.MiB)
+        tree = r.walk_sizes(self.p("home"), keep=r.MiB, skip={self.p("home", "out")})
+        self.assertEqual([c.name for c in tree.children], ["in"])
+
+    def test_ctrl_c_stops_the_workers(self):
+        for n in range(200):
+            mkfile(self.p("home", f"d{n}", "f"), 1)
+
+        class Interrupt:
+            def update(self, *a):
+                raise KeyboardInterrupt
+
+        real = r.os.scandir
+
+        def slow(path="."):
+            time.sleep(0.02)
+            return real(path)
+
+        before = r.threading.active_count()
+        with mock.patch.object(r.os, "scandir", slow), self.assertRaises(KeyboardInterrupt):
+            r.walk_sizes(self.p("home"), Interrupt(), workers=2)
+        for _ in range(100):
+            if r.threading.active_count() == before:
+                break
+            time.sleep(0.02)
+        self.assertEqual(r.threading.active_count(), before)
+
     def test_sensitive_and_package_folders_are_one_total(self):
         for d in (".ssh", ".aws", "Some.app", "gcloud"):
             mkfile(self.p("home", d, "inner", "secret-name"), 2 * r.MiB)
