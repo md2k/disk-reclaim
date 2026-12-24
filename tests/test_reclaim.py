@@ -266,6 +266,73 @@ class ToolDetectorTests(Base):
         self.assertEqual(r.parse_lsof_clones(out), {"code_sign_clone.Q1"})
 
 
+class TrashAndModelTests(Base):
+    def models(self, outputs=None, **kw):
+        kw.setdefault("lm_dirs", [self.p("lm")])
+        kw.setdefault("hf_dir", self.p("hub"))
+        kw.setdefault("ollama_dir", self.p("ollama"))
+        run = fake_run(outputs or {})
+        with mock.patch.object(r, "find_tool", lambda n: "/fake/" + n), mock.patch.object(r, "_run", run), \
+                mock.patch.object(r, "SUDO_USER", None):
+            return r.detect_models(**kw), run
+
+    def test_trash_lists_entries_without_preselecting(self):
+        mkfile(self.p("trash", "old-model", "weights"), 2 * r.MiB)
+        mkfile(self.p("trash", "note.txt"), 10)
+        mkfile(self.p("trash", ".DS_Store"), 10)
+        os.symlink(self.p("elsewhere"), self.p("trash", "link"))
+        cat = r.detect_trash(self.p("trash"))
+        self.assertEqual(sorted(i.label for i in cat.items), ["note.txt", "old-model"])
+        self.assertEqual({(i.status, i.selected) for i in cat.items}, {(r.OPTIONAL, False)})
+        self.assertEqual(r.toggle_category(cat), "")          # space on the category empties it all
+        res = r.execute(r.selected_items([cat]), self.cfg())
+        self.assertTrue(all(x.ok for x in res), [x.message for x in res])
+        self.assertEqual(sorted(os.listdir(self.p("trash"))), [".DS_Store", "link"])
+
+    def test_no_trash_folder(self):
+        self.assertIsNone(r.detect_trash(self.p("missing")))
+
+    def test_model_folders_are_review_only(self):
+        mkfile(self.p("lm", "pub", "Thing-7B-GGUF", "w.gguf"), 3 * r.MiB)
+        mkfile(self.p("lm", "pub", "Thing-7B-MLX-4bit", "w"), r.MiB)
+        mkfile(self.p("hub", "models--org--name", "blobs", "b"), 2 * r.MiB)
+        mkfile(self.p("hub", "version.txt"), 1)
+        cat, _ = self.models()
+        self.assertEqual([(i.label, i.note) for i in cat.items], [
+            ("lm studio: pub/Thing-7B-GGUF", "LM Studio GGUF"),
+            ("hugging face: org/name", "HF model"),
+            ("lm studio: pub/Thing-7B-MLX-4bit", "LM Studio MLX"),
+        ])
+        self.assertEqual({(i.status, i.selected) for i in cat.items}, {(r.REVIEW, False)})
+        self.assertEqual(r.check_path(cat.items[0], self.cfg()), self.p("lm", "pub", "Thing-7B-GGUF"))
+
+    def test_linked_model_folder_counted_once(self):
+        mkfile(self.p("lm", "pub", "m", "w"), r.MiB)
+        os.symlink(self.p("lm"), self.p("lm-link"))
+        cat, _ = self.models(lm_dirs=[self.p("lm"), self.p("lm-link")])
+        self.assertEqual(len(cat.items), 1)
+
+    OLLAMA = ("NAME                ID              SIZE      MODIFIED\n"
+              "llama3:latest       365c0bd3c000    4.7 GB    2 weeks ago\n"
+              "hf.co/a/b:Q4_K_M    0123456789ab    815 MB    3 days ago\n"
+              "big:cloud           abcdefabcdef    -         1 day ago\n")
+
+    def test_ollama_models_removed_through_ollama(self):
+        os.makedirs(self.p("ollama"))
+        cat, _ = self.models({"-x ollama": (0, "123\n"), "list": (0, self.OLLAMA)})
+        self.assertEqual([(i.label, i.size, i.command) for i in cat.items], [
+            ("ollama: llama3:latest", 4_700_000_000, ["/fake/ollama", "rm", "llama3:latest"]),
+            ("ollama: hf.co/a/b:Q4_K_M", 815_000_000, ["/fake/ollama", "rm", "hf.co/a/b:Q4_K_M"]),
+        ])
+
+    def test_stopped_ollama_is_not_started(self):
+        mkfile(self.p("ollama", "blobs", "sha256-x"), 2 * r.MiB)
+        cat, run = self.models()
+        self.assertEqual([(i.label, i.status, i.command) for i in cat.items],
+                         [("ollama: all models", r.PROTECTED, None)])
+        self.assertNotIn(["/fake/ollama", "list"], run.calls)
+
+
 class DeleteTests(Base):
     def item(self, path, guard=None, name=None):
         return r.Item("x", 1, r.PRESELECT, path=path, guard=guard or self.root,
