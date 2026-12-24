@@ -29,7 +29,7 @@ try:
 except ImportError:  # e.g. Windows without windows-curses; --dry-run still works
     curses = None  # type: ignore[assignment]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 IS_MAC = sys.platform == "darwin"
 DAY = 86400.0
@@ -1025,6 +1025,286 @@ def scan(cfg: Config, progress: Optional[Progress] = None) -> Tuple[List[Categor
     return cats, warnings + DENIED.warnings()
 
 
+# ---------------------------------------------------------------- big rocks (view only)
+
+
+ROCK_MIN = 100 * MiB          # smaller files and folders are only counted in their parent
+ROCK_SHOW = GiB               # smallest entry in the --rocks printout
+ROCK_PRINT_DEPTH = 4
+CHANGE_MIN = 500 * MiB        # smaller changes between reports are not listed
+# Counted as one total: their contents are never listed or saved.
+SENSITIVE = frozenset({".ssh", ".aws", ".gnupg", ".azure", ".kube", "gcloud"})
+SF_DATALESS = 0x40000000      # macOS: a cloud folder that isn't downloaded; listing it would fetch it
+
+
+@dataclass
+class Rock:
+    name: str
+    size: int                                # allocated bytes, everything inside included
+    is_dir: bool = True
+    children: List["Rock"] = field(default_factory=list)
+
+
+def walk_sizes(root: str, progress: Optional[Progress] = None, keep: int = ROCK_MIN) -> Rock:
+    """Size every folder under root from file system metadata. No file is ever opened.
+
+    Entries of at least keep bytes stay in the tree; smaller ones only add to their parent.
+    """
+    root_dev = os.lstat(root).st_dev
+    linked: Set[Tuple[int, int]] = set()
+
+    def walk(path: str, name: str, own: int) -> Rock:
+        node = Rock(name, own)
+        try:
+            with os.scandir(path) as it:
+                entries = list(it)
+        except OSError as err:
+            DENIED.note(path, err)
+            return node
+        if progress:
+            progress.tick(path)
+        for e in entries:
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_dev != root_dev:
+                    continue  # another file system
+                if getattr(st, "st_flags", 0) & SF_DATALESS:
+                    node.size += _alloc(st)
+                    continue
+                child = walk(e.path, e.name, _alloc(st))
+            else:
+                if st.st_nlink > 1:
+                    key = (st.st_dev, st.st_ino)
+                    if key in linked:
+                        continue
+                    linked.add(key)
+                child = Rock(e.name, _alloc(st), False)
+            node.size += child.size
+            if child.size >= keep:
+                node.children.append(child)
+        if name in SENSITIVE or PACKAGE_RE.search(name):
+            node.children = []
+        node.children.sort(key=lambda c: c.size, reverse=True)
+        return node
+
+    st = os.lstat(root)
+    return walk(root, os.path.basename(root), _alloc(st))
+
+
+# -- saved size reports, to see what grew
+
+
+REPORT_DAYS = 7               # days with a report that are kept
+REPORT_PER_DAY = 3            # the first of the day and the most recent ones
+REPORT_DEPTH = 6
+_REPORT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-\d{6}\.json$")
+
+
+def report_dir() -> str:
+    return os.path.join(HOME, ".local", "state", "reclaim", "reports")
+
+
+def flatten(tree: Rock, depth: int = REPORT_DEPTH) -> Dict[str, int]:
+    """{folder path relative to the tree: size}. Folders only, so no file names get saved."""
+    out = {".": tree.size}
+
+    def add(node: Rock, prefix: str, level: int) -> None:
+        for c in node.children:
+            if c.is_dir:
+                out[prefix + c.name] = c.size
+                if level < depth:
+                    add(c, prefix + c.name + "/", level + 1)
+
+    add(tree, "", 1)
+    return out
+
+
+def _owner() -> Optional[Tuple[int, int]]:
+    """Under sudo, who the report files should belong to."""
+    if not SUDO_USER:
+        return None
+    try:
+        import pwd
+        p = pwd.getpwnam(SUDO_USER)
+    except (ImportError, KeyError):
+        return None
+    return p.pw_uid, p.pw_gid
+
+
+def _make_private_dir(path: str, owner: Optional[Tuple[int, int]]) -> None:
+    missing = []
+    p = path
+    while not os.path.lexists(p):
+        missing.append(p)
+        p = os.path.dirname(p)
+    # as root, never write through a link someone else could have pointed elsewhere
+    if owner and os.path.realpath(path) != path:
+        raise OSError(f"{short(path)} goes through a symlink; not writing there as root")
+    for d in reversed(missing):
+        os.mkdir(d, 0o700)
+        if owner:
+            os.lchown(d, *owner)
+
+
+def list_reports(rdir: str) -> List[str]:
+    """Report file names, oldest first."""
+    try:
+        with os.scandir(rdir) as it:
+            return sorted(e.name for e in it if _REPORT_RE.match(e.name) and e.is_file(follow_symlinks=False))
+    except OSError:
+        return []
+
+
+def load_report(path: str) -> Optional[dict]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    ok = isinstance(data, dict) and isinstance(data.get("folders"), dict) and "time" in data
+    return data if ok else None
+
+
+def baseline_report(rdir: str, now: float) -> Optional[dict]:
+    """What to compare with: the newest report from an earlier day, else the newest one."""
+    names = list_reports(rdir)
+    today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    earlier = [n for n in names if _REPORT_RE.match(n).group(1) < today]
+    for name in list(reversed(earlier)) + list(reversed(names)):
+        data = load_report(os.path.join(rdir, name))
+        if data:
+            return data
+    return None
+
+
+def prune_reports(rdir: str, days: int = REPORT_DAYS, per_day: int = REPORT_PER_DAY) -> None:
+    """Keep the last `days` days that have a report; per day the first and the latest per_day - 1."""
+    by_day: Dict[str, List[str]] = {}
+    for name in list_reports(rdir):
+        by_day.setdefault(_REPORT_RE.match(name).group(1), []).append(name)
+    keep: Set[str] = set()
+    for day in sorted(by_day)[-days:]:
+        names = by_day[day]
+        keep.update(names[:1] + names[1:][-(per_day - 1):])
+    for names in by_day.values():
+        for name in names:
+            if name not in keep:
+                os.remove(os.path.join(rdir, name))
+
+
+def save_report(folders: Dict[str, int], unreadable: int, now: float, rdir: Optional[str] = None) -> str:
+    rdir = rdir or report_dir()
+    owner = _owner()
+    _make_private_dir(rdir, owner)
+    path = os.path.join(rdir, datetime.fromtimestamp(now).strftime("%Y-%m-%d-%H%M%S") + ".json")
+    if os.path.lexists(path):
+        os.remove(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        if owner:
+            os.fchown(fh.fileno(), *owner)
+        json.dump({"time": now, "as_root": IS_ROOT, "unreadable": unreadable, "folders": folders}, fh)
+    prune_reports(rdir)
+    return path
+
+
+def report_changes(old: Dict[str, int], new: Dict[str, int],
+                   minimum: int = CHANGE_MIN) -> List[Tuple[str, int]]:
+    """(folder, bytes grown or freed), largest first. A folder whose change is nearly all inside one
+    listed subfolder is left out, so each change shows once, as deep as it goes."""
+    delta = {k: new.get(k, 0) - old.get(k, 0) for k in set(old) | set(new)}
+    big = [k for k, d in delta.items() if k != "." and abs(d) >= minimum]
+    out = []
+    for k in big:
+        d = delta[k]
+        if not any(c.startswith(k + "/") and delta[c] * d > 0 and abs(delta[c]) >= 0.8 * abs(d) for c in big):
+            out.append((k, d))
+    return sorted(out, key=lambda x: (-abs(x[1]), x[0]))
+
+
+@dataclass
+class Rocks:
+    tree: Rock
+    before: Dict[str, int] = field(default_factory=dict)   # folder sizes of the report compared with
+    since: Optional[float] = None
+    changes: List[Tuple[str, int]] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+
+def scan_rocks(cfg: Config, progress: Optional[Progress] = None, rdir: Optional[str] = None,
+               now: Optional[float] = None) -> Rocks:
+    """Size the roots. For the home folder, also save a report and compare it with an earlier one."""
+    DENIED.reset()
+    trees = []
+    for root in cfg.roots:
+        if os.path.isdir(root) and not os.path.islink(root):
+            tree = walk_sizes(root, progress, keep=ROCK_MIN)
+            tree.name = short(root)
+            trees.append(tree)
+    top = trees[0] if len(trees) == 1 else Rock("roots", sum(t.size for t in trees), children=trees)
+    rocks = Rocks(top, warnings=DENIED.warnings())
+    if cfg.roots != [HOME] or not trees:
+        return rocks  # reports of different folders can't be compared
+    now = now or time.time()
+    rdir = rdir or report_dir()
+    folders = flatten(top)
+    unreadable = len(DENIED.no_permission) + len(DENIED.privacy)
+    old = baseline_report(rdir, now)
+    if old:
+        rocks.before, rocks.since = old["folders"], old["time"]
+        rocks.changes = report_changes(rocks.before, folders)
+        if (old.get("as_root"), old.get("unreadable")) != (IS_ROOT, unreadable):
+            rocks.warnings.append("the earlier report could read a different set of folders (sudo or "
+                                  "privacy settings), so some changes may not be real")
+    try:
+        save_report(folders, unreadable, now, rdir)
+    except OSError as e:
+        rocks.warnings.append(f"size report not saved: {e}")
+    return rocks
+
+
+def signed(n: int) -> str:
+    return ("+" if n >= 0 else "-") + human(abs(n))
+
+
+def rocks_lines(rocks: Rocks, limit: int = 10, depth: int = ROCK_PRINT_DEPTH) -> List[str]:
+    lines = [f"big rocks   {human(rocks.tree.size)} in {rocks.tree.name}   (view only, sizes from metadata)"]
+
+    def add(node: Rock, level: int) -> None:
+        big = [c for c in node.children if c.size >= ROCK_SHOW]
+        shown = big if limit == 0 else big[:limit]
+        for c in shown:
+            lines.append(f"  {human(c.size):>8}  {'  ' * level}{c.name}{'/' if c.is_dir else ''}")
+            if level + 1 < depth:
+                add(c, level + 1)
+        if len(big) > len(shown):
+            lines.append(f"  {'':>8}  {'  ' * level}... {len(big) - len(shown)} more")
+
+    add(rocks.tree, 0)
+    if rocks.since:
+        lines += ["", f"changed since {datetime.fromtimestamp(rocks.since).strftime('%Y-%m-%d %H:%M')}"]
+        shown_changes = rocks.changes if limit == 0 else rocks.changes[:limit * 2]
+        lines += [f"  {signed(d):>9}  {name}/" for name, d in shown_changes]
+        if not rocks.changes:
+            lines.append(f"  nothing by {human(CHANGE_MIN)} or more")
+        elif len(rocks.changes) > len(shown_changes):
+            lines.append(f"  ... {len(rocks.changes) - len(shown_changes)} more")
+    return lines
+
+
+def rocks_json(rocks: Rocks) -> dict:
+    return {
+        "version": __version__,
+        "tree": asdict(rocks.tree),
+        "since": rocks.since,
+        "changes": [{"folder": name, "bytes": d} for name, d in rocks.changes],
+        "warnings": rocks.warnings,
+    }
+
+
 # ---------------------------------------------------------------- delete
 
 
@@ -1168,8 +1448,9 @@ def report_json(cats: List[Category], warnings: List[str], space: Optional[Space
 # ---------------------------------------------------------------- picker (curses)
 
 
-KEYS_MAIN = "↑↓ move  space toggle  a all  → open  c clean  i disk  q quit"
+KEYS_MAIN = "space pick  a all  → open  c clean  i disk  b sizes  q quit"
 KEYS_CAT = "↑↓ move  space toggle  a all  s sort  ← back  c clean  q quit"
+KEYS_ROCKS = "↑↓ move  → open  ← back  q close   (view only)"
 SORTS = ("size", "age", "name")
 
 
@@ -1197,6 +1478,22 @@ def toggle_category(c: Category) -> str:
     return ""
 
 
+class ScreenProgress(Progress):
+    """Scan progress drawn on the picker's message line."""
+
+    def __init__(self, scr) -> None:
+        super().__init__(enabled=True)
+        self.scr = scr
+
+    def show(self, text: str) -> None:
+        h, w = self.scr.getmaxyx()
+        try:
+            self.scr.addnstr(h - 2, 0, (" " + fit(text, w - 3) + "   (Ctrl-C cancels)").ljust(w - 1), w - 1)
+        except curses.error:
+            pass
+        self.scr.refresh()
+
+
 def fit(text: str, width: int) -> str:
     """Shorten text to width, keeping the end (paths are most telling at the end)."""
     if width <= 1:
@@ -1213,6 +1510,7 @@ class Tui:
         self.msg = (f"swap {human(space.swap_used)} in use, a reboot frees it  (i: where the space is)"
                     if space and space.swap_high else "")
         self.log: List[Result] = []
+        self.rocks: Optional[Rocks] = None
         try:
             curses.curs_set(0)
         except curses.error:
@@ -1448,6 +1746,7 @@ class Tui:
             return
         before = shutil.disk_usage(HOME).free
         results = execute(sel, self.cfg, self.progress)
+        self.rocks = None  # sizes changed
         after = shutil.disk_usage(HOME).free
         self.log += results
         done = {id(x.item) for x in results if x.ok}
@@ -1473,6 +1772,81 @@ class Tui:
             return
         lines = space_lines(self.space)
         self.dialog(lines[0], [x[2:] for x in lines[1:]], "any key to continue")
+
+    def draw_rocks(self, path: List[Rock], pos: int, top: int) -> int:
+        """One folder of the size tree. Returns the first visible row."""
+        scr, node = self.scr, path[-1]
+        scr.erase()
+        h, w = scr.getmaxyx()
+        lh = self.list_height()
+        if pos < top:
+            top = pos
+        elif pos >= top + lh:
+            top = pos - lh + 1
+        rel = "/".join(n.name for n in path[1:])
+        self.put(0, 0, f" big rocks   {human(node.size)}".ljust(w), curses.A_REVERSE | curses.A_BOLD)
+        self.put(1, 1, fit(path[0].name + ("/" + rel if rel else ""), w - 2), curses.A_BOLD)
+        since = self.rocks.since if self.rocks else None
+        note = (f"change since {datetime.fromtimestamp(since).strftime('%m-%d %H:%M')}" if since
+                else "changes show from the next saved report on")
+        self.put(2, 1, fit(note, w - 2), curses.A_DIM)
+        if not node.children:
+            self.put(3, 2, f"nothing inside of {human(ROCK_MIN)} or more (or contents not listed)", curses.A_DIM)
+        before = self.rocks.before if self.rocks else {}
+        for n, c in enumerate(node.children[top:top + lh]):
+            key = (rel + "/" if rel else "") + c.name
+            change = ""
+            if before and c.is_dir and len(path) <= REPORT_DEPTH:
+                d = c.size - before.get(key, 0)
+                if abs(d) >= CHANGE_MIN:
+                    change = signed(d)
+            text = f" {human(c.size):>8} {change:>9}  " + c.name + ("/" if c.is_dir else "")
+            self.put(3 + n, 0, text.ljust(w), curses.A_REVERSE if top + n == pos else 0)
+        rest = node.size - sum(c.size for c in node.children)
+        self.put(h - 3, 0, "─" * w, curses.A_DIM)
+        self.put(h - 2, 1, fit(f"{human(rest)} here in smaller files and folders", w - 2))
+        self.put(h - 1, 1, KEYS_ROCKS, curses.A_DIM)
+        scr.refresh()
+        return top
+
+    def show_rocks(self) -> None:
+        if self.rocks is None:
+            self.draw()
+            try:
+                self.rocks = scan_rocks(self.cfg, ScreenProgress(self.scr))
+            except KeyboardInterrupt:
+                self.msg = "size scan cancelled"
+                return
+            if self.rocks.warnings:
+                self.dialog("sizes may be incomplete", self.rocks.warnings, "any key to continue")
+        path, stack, pos, top = [self.rocks.tree], [], 0, 0
+        while True:
+            top = self.draw_rocks(path, pos, top)
+            k = self.scr.getch()
+            n = len(path[-1].children)
+            if k in (ord("q"), ord("Q"), ord("b")):
+                return
+            elif k in (curses.KEY_UP, ord("k")):
+                pos -= 1
+            elif k in (curses.KEY_DOWN, ord("j")):
+                pos += 1
+            elif k == curses.KEY_PPAGE:
+                pos -= self.list_height()
+            elif k == curses.KEY_NPAGE:
+                pos += self.list_height()
+            elif k in (curses.KEY_RIGHT, curses.KEY_ENTER, 10, 13, ord("l")):
+                if n and path[-1].children[pos].is_dir:
+                    stack.append((pos, top))
+                    path.append(path[-1].children[pos])
+                    pos = top = 0
+                    continue
+            elif k in (curses.KEY_LEFT, curses.KEY_BACKSPACE, 127, 27, ord("h")):
+                if not stack:
+                    return
+                path.pop()
+                pos, top = stack.pop()
+                continue
+            pos = max(0, min(pos, len(path[-1].children) - 1))
 
     def loop(self) -> None:
         while True:
@@ -1508,6 +1882,8 @@ class Tui:
                 self.clean()
             elif k == ord("i"):
                 self.show_space()
+            elif k == ord("b"):
+                self.show_rocks()
 
 
 def run_tui(cats: List[Category], cfg: Config, space: Optional[Space] = None) -> List[Result]:
@@ -1561,13 +1937,15 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="list files at least this big for review (default 1)")
     p.add_argument("--no-big-files", action="store_true", help="skip the big-file listing")
     p.add_argument("--dry-run", action="store_true", help="scan and print a report; never deletes")
-    p.add_argument("--json", action="store_true", help="with --dry-run: print the report as JSON")
+    p.add_argument("--rocks", action="store_true",
+                   help="print the largest folders and what changed since the last report; never deletes")
+    p.add_argument("--json", action="store_true", help="with --dry-run or --rocks: print JSON")
     p.add_argument("--limit", type=int, default=10, metavar="N",
-                   help="with --dry-run: items shown per category (0 = all, default 10)")
+                   help="with --dry-run or --rocks: rows per category or folder (0 = all, default 10)")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = p.parse_args(argv)
-    if args.json and not args.dry_run:
-        p.error("--json needs --dry-run")
+    if args.json and not (args.dry_run or args.rocks):
+        p.error("--json needs --dry-run or --rocks")
     if args.limit < 0:
         p.error("--limit must be >= 0")
     if args.older_than < 0:
@@ -1585,9 +1963,30 @@ def make_config(args: argparse.Namespace) -> Config:
     )
 
 
+def run_rocks(args: argparse.Namespace, cfg: Config) -> int:
+    progress = Progress(enabled=sys.stderr.isatty() and not args.json)
+    try:
+        rocks = scan_rocks(cfg, progress)
+    except KeyboardInterrupt:
+        progress.done()
+        return 130
+    progress.done()
+    if args.json:
+        json.dump(rocks_json(rocks), sys.stdout, indent=2)
+        print()
+        return 0
+    print(headline() + "\n")
+    print("\n".join(rocks_lines(rocks, args.limit)))
+    for w in rocks.warnings:
+        print(f"warning: {w}", file=sys.stderr)
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     cfg = make_config(args)
+    if args.rocks:
+        return run_rocks(args, cfg)
     if not args.dry_run and (curses is None or not sys.stdin.isatty() or not sys.stdout.isatty()):
         print("reclaim: the picker needs a terminal; use --dry-run for a report", file=sys.stderr)
         return 2

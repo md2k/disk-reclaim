@@ -333,6 +333,120 @@ class TrashAndModelTests(Base):
         self.assertNotIn(["/fake/ollama", "list"], run.calls)
 
 
+class RockTests(Base):
+    def sizes(self, keep=r.MiB):
+        return r.walk_sizes(self.p("home"), keep=keep)
+
+    def test_tree_sizes_and_small_entries(self):
+        mkfile(self.p("home", ".cache", "models", "w"), 3 * r.MiB)
+        mkfile(self.p("home", "Library", "x", "small"), 10)
+        mkfile(self.p("home", "disk.img"), 2 * r.MiB)
+        os.symlink(self.p("home", ".cache"), self.p("home", "link"))
+        tree = self.sizes()
+        self.assertEqual([(c.name, c.is_dir) for c in tree.children], [(".cache", True), ("disk.img", False)])
+        self.assertEqual(r.dir_usage(self.p("home"))[0], tree.size)
+        self.assertEqual(sorted(r.flatten(tree)), [".", ".cache", ".cache/models"])  # no file names
+
+    def test_sensitive_and_package_folders_are_one_total(self):
+        for d in (".ssh", ".aws", "Some.app", "gcloud"):
+            mkfile(self.p("home", d, "inner", "secret-name"), 2 * r.MiB)
+        tree = self.sizes()
+        self.assertEqual({c.name: c.children for c in tree.children},
+                         {".ssh": [], ".aws": [], "Some.app": [], "gcloud": []})
+        self.assertTrue(all(c.size >= 2 * r.MiB for c in tree.children))
+
+    def test_changes_show_once_at_the_deepest_folder(self):
+        old = {".": 10, "a": 5 * r.GiB, "a/b": 4 * r.GiB, "gone": 2 * r.GiB, "same": r.GiB}
+        new = {".": 20, "a": 8 * r.GiB, "a/b": 7 * r.GiB, "same": r.GiB + r.MiB, "new": r.GiB}
+        self.assertEqual(r.report_changes(old, new),
+                         [("a/b", 3 * r.GiB), ("gone", -2 * r.GiB), ("new", r.GiB)])
+
+    def stamp(self, day, hour):
+        return time.mktime((2026, 12, day, hour, 0, 0, 0, 0, -1))
+
+    def test_keeps_seven_days_of_first_and_two_latest(self):
+        rdir = self.p("reports")
+        for day in range(1, 10):
+            r.save_report({".": day}, 0, self.stamp(day, 9), rdir)
+        for hour in (10, 11, 12, 13):
+            r.save_report({".": hour}, 0, self.stamp(9, hour), rdir)
+        names = r.list_reports(rdir)
+        self.assertEqual([n[8:10] for n in names], ["03", "04", "05", "06", "07", "08", "09", "09", "09"])
+        self.assertEqual([n[11:13] for n in names[-3:]], ["09", "12", "13"])
+        self.assertEqual(os.stat(os.path.join(rdir, names[0])).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(rdir).st_mode & 0o777, 0o700)
+
+    def test_prune_leaves_other_files_alone(self):
+        rdir = self.p("reports")
+        mkfile(os.path.join(rdir, "notes.json"), 1)
+        for day in range(1, 10):
+            r.save_report({".": day}, 0, self.stamp(day, 9), rdir)
+        self.assertIn("notes.json", os.listdir(rdir))
+
+    def test_baseline_prefers_an_earlier_day(self):
+        rdir = self.p("reports")
+        self.assertIsNone(r.baseline_report(rdir, self.stamp(2, 12)))
+        r.save_report({".": 1}, 0, self.stamp(2, 9), rdir)
+        self.assertEqual(r.baseline_report(rdir, self.stamp(2, 12))["folders"], {".": 1})
+        r.save_report({".": 2}, 0, self.stamp(1, 9), rdir)
+        mkfile(os.path.join(rdir, "2026-12-01-230000.json"), 3)          # broken: skipped
+        self.assertEqual(r.baseline_report(rdir, self.stamp(2, 12))["folders"], {".": 2})
+
+    def test_scan_saves_and_compares(self):
+        home, rdir = self.p("home"), self.p("state", "reports")
+        mkfile(self.p("home", "data", "a"), r.MiB)
+        cfg = r.Config(roots=[home])
+        with mock.patch.object(r, "HOME", home), mock.patch.object(r, "ROCK_MIN", r.MiB):
+            first = r.scan_rocks(cfg, rdir=rdir, now=self.stamp(1, 9))
+            mkfile(self.p("home", "data", "b"), 3 * r.MiB)
+            with mock.patch.object(r.report_changes, "__defaults__", (r.MiB,)):
+                second = r.scan_rocks(cfg, rdir=rdir, now=self.stamp(2, 9))
+        self.assertIsNone(first.since)
+        self.assertEqual([name for name, _ in second.changes], ["data"])
+        self.assertEqual(second.warnings, [])
+        text = "\n".join(r.rocks_lines(second))
+        self.assertIn("changed since 2026-12-01 09:00", text)
+        self.assertIn("data/", text)
+        json.dumps(r.rocks_json(second))
+
+    def test_other_roots_save_no_report(self):
+        mkfile(self.p("home", "f"), 10)
+        rdir = self.p("reports")
+        r.scan_rocks(r.Config(roots=[self.p("home")]), rdir=rdir)
+        self.assertFalse(os.path.exists(rdir))
+
+
+class PrivacyTests(Base):
+    def test_scans_never_open_a_file(self):
+        for parts in (("proj", ".terraform", "f"), ("lm", "pub", "m", "w"), ("hub", "models--a--b", "w"),
+                      ("trash", "x"), (".aws", "credentials"), ("proj", "package.json")):
+            mkfile(self.p(*parts), 2 * r.MiB)
+
+        def refuse(*a, **kw):
+            raise AssertionError(f"a scan opened {a[0]}")
+
+        with mock.patch("builtins.open", refuse), mock.patch("io.open", refuse), mock.patch("os.open", refuse), \
+                mock.patch.object(r, "find_tool", lambda n: None):
+            found, _ = r.walk_roots(self.cfg(big_file=r.MiB))
+            r.detect_artifacts(self.cfg(), found, time.time())
+            r.detect_trash(self.p("trash"))
+            r.detect_models([self.p("lm")], self.p("hub"), self.p("none"))
+            r.walk_sizes(self.root, keep=1)
+
+    def test_no_command_that_prints_environments(self):
+        run = fake_run({"-x ollama": (0, "1\n"), "system df --format {{json .}}": (0, "")})
+        os.makedirs(self.p("ollama"))
+        with mock.patch.object(r, "_run", run), mock.patch.object(r, "find_tool", lambda n: "/fake/" + n), \
+                mock.patch.object(r, "HOME", self.root), mock.patch.object(r, "IS_MAC", True):
+            r.scan(self.cfg())
+            r.space_overview()
+            r.detect_models([], self.p("none"), self.p("ollama"))
+        self.assertTrue(run.calls)
+        for cmd in run.calls:
+            self.assertNotEqual(os.path.basename(cmd[0]), "ps")
+            self.assertNotIn("inspect", cmd)
+
+
 class DeleteTests(Base):
     def item(self, path, guard=None, name=None):
         return r.Item("x", 1, r.PRESELECT, path=path, guard=guard or self.root,
@@ -521,6 +635,7 @@ class SpaceTests(Base):
 
 class CliTests(Base):
     def test_arg_validation(self):
+        self.assertTrue(r.parse_args(["--rocks", "--json"]).rocks)
         for argv in (["--json"], ["--dry-run", "--limit", "-1"], ["--big-file-gb", "0"]):
             with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
                 r.parse_args(argv)
