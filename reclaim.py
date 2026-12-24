@@ -543,6 +543,121 @@ def detect_tf_versions(now: float, vdir: Optional[str] = None,
     return cat
 
 
+# ---------------------------------------------------------------- trash (macOS)
+
+
+def detect_trash(tdir: Optional[str] = None) -> Optional[Category]:
+    """What is already in the Trash, one row per entry. Emptying it is what gives the space back."""
+    tdir = norm(tdir or os.path.join(HOME, ".Trash"))
+    try:
+        with os.scandir(tdir) as it:
+            entries = list(it)
+    except FileNotFoundError:
+        return None
+    except OSError as err:
+        DENIED.note(tdir, err)
+        return None
+    cat = Category("trash", "trash", "gone for good once deleted here")
+    for e in entries:
+        if e.name == ".DS_Store" or e.is_symlink():
+            continue
+        size, last = dir_usage(e.path)
+        cat.items.append(Item(label=e.name, size=size, status=OPTIONAL, note="in the Trash", last_used=last,
+                              path=e.path, guard=tdir, expect_name=e.name))
+    return cat
+
+
+# ---------------------------------------------------------------- AI models
+
+
+_MODELS_HINT = "download again if you still want it; check before deleting"
+# `ollama list` rows: NAME  ID  SIZE  MODIFIED
+_OLLAMA_RE = re.compile(r"^([A-Za-z0-9][\w./:-]*)\s+[0-9a-f]{12}\s+([\d.]+)\s*([KMGT]?B)\b")
+
+
+def _subdirs(path: str) -> List[os.DirEntry]:
+    try:
+        with os.scandir(path) as it:
+            return sorted((e for e in it if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
+    except FileNotFoundError:
+        return []
+    except OSError as err:
+        DENIED.note(path, err)
+        return []
+
+
+def lm_studio_dirs() -> List[str]:
+    return [os.path.join(HOME, ".lmstudio", "models"), os.path.join(HOME, ".cache", "lm-studio", "models")]
+
+
+def hf_hub_dir() -> str:
+    hub = os.environ.get("HF_HUB_CACHE")
+    if hub:
+        return hub
+    return os.path.join(os.environ.get("HF_HOME") or os.path.join(HOME, ".cache", "huggingface"), "hub")
+
+
+def parse_ollama_list(out: str) -> List[Tuple[str, int]]:
+    """(model, size) rows of `ollama list`. Cloud models have no size and are left out."""
+    rows = []
+    for line in out.splitlines():
+        m = _OLLAMA_RE.match(line)
+        if m:
+            rows.append((m.group(1), int(float(m.group(2)) * _DOCKER_UNITS[m.group(3)])))
+    return rows
+
+
+def _model_folder(label: str, path: str, note: str) -> Item:
+    size, last = dir_usage(path)
+    return Item(label=label, size=size, status=REVIEW, note=note, last_used=last, path=path,
+                guard=os.path.dirname(path), expect_name=os.path.basename(path))
+
+
+def detect_models(lm_dirs: Optional[List[str]] = None, hf_dir: Optional[str] = None,
+                  ollama_dir: Optional[str] = None) -> Optional[Category]:
+    """Downloaded models, one row each. Always for review: only you know which ones you use."""
+    cat = Category("ai-models", "AI models (review)", _MODELS_HINT)
+    seen: Set[str] = set()
+    for base in (lm_dirs if lm_dirs is not None else lm_studio_dirs()):
+        base = norm(base)
+        if base in seen:
+            continue
+        seen.add(base)
+        for publisher in _subdirs(base):
+            for model in _subdirs(publisher.path):
+                upper = model.name.upper()
+                fmt = next((f for f in ("GGUF", "MLX") if f in upper), "")
+                cat.items.append(_model_folder(f"lm studio: {publisher.name}/{model.name}", model.path,
+                                               f"LM Studio {fmt}".strip()))
+    for repo in _subdirs(norm(hf_dir or hf_hub_dir())):
+        kind, _, name = repo.name.partition("--")
+        if kind in ("models", "datasets") and name:
+            cat.items.append(_model_folder(f"hugging face: {name.replace('--', '/')}", repo.path,
+                                           f"HF {kind[:-1]}"))
+    _add_ollama(cat, norm(ollama_dir or os.path.join(HOME, ".ollama", "models")))
+    cat.items.sort(key=lambda i: i.size, reverse=True)
+    return cat
+
+
+def _add_ollama(cat: Category, models_dir: str) -> None:
+    """Ollama keeps models as shared blobs, so they are listed and removed through `ollama` itself."""
+    if not os.path.isdir(models_dir):
+        return
+    ollama = find_tool("ollama")
+    # `ollama list` can start the server, so only ask one that is already running
+    if ollama and _cmd_out(["pgrep", "-x", "ollama"]) is not None:
+        out = _cmd_out(["ollama", "list"], user=True)
+        if out is not None:
+            for name, size in parse_ollama_list(out):
+                cat.items.append(Item(label=f"ollama: {name}", size=size, status=REVIEW,
+                                      note="layers may be shared", command=[ollama, "rm", name], as_user=True))
+            return
+    size, last = dir_usage(models_dir)
+    if size >= MiB:
+        cat.items.append(Item(label="ollama: all models", size=size, status=PROTECTED,
+                              note="start ollama to list", last_used=last))
+
+
 # ---------------------------------------------------------------- browser code-sign clones (macOS)
 
 
@@ -891,8 +1006,14 @@ def scan(cfg: Config, progress: Optional[Progress] = None) -> Tuple[List[Categor
     if progress:
         progress.show("checking tool caches")
     keep(safe("tool caches", detect_caches))
+    if progress:
+        progress.show("checking AI models")
+    keep(safe("AI models", detect_models))
     keep(safe("terraform versions", lambda: detect_tf_versions(now)))
     if IS_MAC:
+        if progress:
+            progress.show("checking the Trash")
+        keep(safe("trash", detect_trash))
         if progress:
             progress.show("checking browser leftovers")
         keep(safe("browser clones", detect_browser_clones))
