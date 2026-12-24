@@ -48,7 +48,8 @@ big rocks   530.0G in ~   (view only, sizes from metadata)
 
 - It walks everything, so it takes a while (about 90 s for 530 GB on an Apple silicon laptop). `--no-rocks`
   skips it, and Ctrl-C while it runs skips it and carries on. A skipped scan saves no report.
-- The progress bar's percentage is an estimate from the last report's total; on a first run there is none.
+- The progress bar's percentage and time left are estimates from the last report (how many folders it walked
+  and how long that took). On a first run there is neither.
 - Only names, sizes and other file system metadata are read; no file is opened.
 - `.ssh`, `.aws`, `.gnupg`, `.azure`, `.kube`, `gcloud`, app bundles and media libraries show as one total.
   Their contents are not listed or saved.

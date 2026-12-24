@@ -298,6 +298,18 @@ def bar_cells(fraction: Optional[float], frame: int, width: int = BAR_WIDTH, fan
     return full * done + empty * (width - done)
 
 
+def clock(seconds: float) -> str:
+    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
+
+
+@dataclass
+class LastRun:
+    """What the previous size scan came to, to estimate how far this one is."""
+    bytes: int = 0
+    dirs: int = 0
+    seconds: float = 0.0
+
+
 class Progress:
     """One self-overwriting status line on stderr while scanning."""
 
@@ -309,9 +321,9 @@ class Progress:
         self.hint = ""
         self.start("scanning")
 
-    def start(self, label: str, expected: int = 0) -> None:
-        """A new phase. expected is the number of bytes the phase should end at, 0 if unknown."""
-        self.label, self.expected = label, expected
+    def start(self, label: str, last: Optional[LastRun] = None) -> None:
+        """A new phase. last is the previous run of the same phase, if there was one."""
+        self.label, self.last = label, last or LastRun()
         self.dirs = self.bytes = self.frame = 0
         self.began = time.monotonic()
         self._last = 0.0
@@ -328,10 +340,26 @@ class Progress:
         self.dirs += 1
         if not self._due():
             return
-        fraction = min(0.99, self.bytes / self.expected) if self.expected else None
+        took = time.monotonic() - self.began
+        fraction = self.fraction()
+        eta = self.eta(fraction, took)
         done = human(self.bytes) if self.bytes else f"{self.dirs} folders"
-        took = int(time.monotonic() - self.began)
-        self.draw(fraction, f"{done}  {took // 60}:{took % 60:02d}", short(path))
+        stats = f"{done}  {clock(took)}"
+        self.draw(fraction, f"{eta}  {stats}" if eta else stats, short(path))
+
+    def fraction(self) -> Optional[float]:
+        """How far along, going by the last run. Folders track time far better than bytes do."""
+        if self.last.dirs:
+            return min(0.99, self.dirs / self.last.dirs)
+        return min(0.99, self.bytes / self.last.bytes) if self.last.bytes else None
+
+    def eta(self, fraction: Optional[float], took: float) -> str:
+        """Time left: the last run's duration at first, this run's own pace more and more."""
+        if not (fraction and self.last.dirs and self.last.seconds):
+            return ""
+        if fraction >= 0.99:
+            return "almost done"
+        return f"~{clock((1 - fraction) * (took + (1 - fraction) * self.last.seconds))} left"
 
     def step(self, n: int, total: int, path: str) -> None:
         self.frame += 1
@@ -1229,13 +1257,14 @@ def load_report(path: str) -> Optional[dict]:
     return data if ok else None
 
 
-def last_total(rdir: str) -> int:
-    """Size of everything in the newest report: how far a new scan is likely to get."""
+def last_run(rdir: str) -> LastRun:
+    """Size, folder count and duration of the newest report's scan."""
     for name in reversed(list_reports(rdir)):
         data = load_report(os.path.join(rdir, name))
         if data:
-            return int(data["folders"].get(".", 0))
-    return 0
+            return LastRun(int(data["folders"].get(".", 0)), int(data.get("dirs", 0)),
+                           float(data.get("seconds", 0)))
+    return LastRun()
 
 
 def baseline_report(rdir: str, now: float) -> Optional[dict]:
@@ -1265,7 +1294,8 @@ def prune_reports(rdir: str, days: int = REPORT_DAYS, per_day: int = REPORT_PER_
                 os.remove(os.path.join(rdir, name))
 
 
-def save_report(folders: Dict[str, int], unreadable: int, now: float, rdir: Optional[str] = None) -> str:
+def save_report(folders: Dict[str, int], unreadable: int, now: float, rdir: Optional[str] = None,
+                dirs: int = 0, seconds: float = 0.0) -> str:
     rdir = rdir or report_dir()
     owner = _owner()
     _make_private_dir(rdir, owner)
@@ -1276,7 +1306,8 @@ def save_report(folders: Dict[str, int], unreadable: int, now: float, rdir: Opti
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         if owner:
             os.fchown(fh.fileno(), *owner)
-        json.dump({"time": now, "as_root": IS_ROOT, "unreadable": unreadable, "folders": folders}, fh)
+        json.dump({"time": now, "as_root": IS_ROOT, "unreadable": unreadable, "dirs": dirs,
+                   "seconds": round(seconds, 1), "folders": folders}, fh)
     prune_reports(rdir)
     return path
 
@@ -1310,7 +1341,8 @@ def scan_rocks(cfg: Config, progress: Optional[Progress] = None, rdir: Optional[
     DENIED.reset()
     rdir = rdir or report_dir()
     if progress:
-        progress.start("sizing", last_total(rdir) if cfg.roots == [HOME] else 0)
+        progress.start("sizing", last_run(rdir) if cfg.roots == [HOME] else None)
+    began = time.monotonic()
     trees = []
     for root in cfg.roots:
         if os.path.isdir(root) and not os.path.islink(root):
@@ -1332,7 +1364,8 @@ def scan_rocks(cfg: Config, progress: Optional[Progress] = None, rdir: Optional[
             rocks.warnings.append("the earlier report could read a different set of folders (sudo or "
                                   "privacy settings), so some changes may not be real")
     try:
-        save_report(folders, unreadable, now, rdir)
+        save_report(folders, unreadable, now, rdir, progress.dirs if progress else 0,
+                    time.monotonic() - began)
     except OSError as e:
         rocks.warnings.append(f"size report not saved: {e}")
     return rocks
