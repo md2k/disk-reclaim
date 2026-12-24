@@ -21,7 +21,8 @@ make install        # links ~/bin/reclaim (PREFIX=... to change)
 ```sh
 reclaim             # scan, then choose in the picker
 reclaim --dry-run   # scan and print a report, never deletes
-reclaim --rocks     # biggest folders and what changed since last time, never deletes
+reclaim --rocks     # only the biggest folders and what changed since last time
+reclaim --no-rocks  # quicker: skip sizing the whole home folder
 sudo reclaim        # include folders your user can't read
 ```
 

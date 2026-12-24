@@ -33,9 +33,9 @@ server isn't running, reclaim doesn't start it and shows one protected row with 
 
 ## Big rocks
 
-The categories only hold what reclaim knows how to clean. `reclaim --rocks`, or `b` in the picker, shows
-where everything else is: folder sizes of your whole home, hidden folders and `~/Library` included. It is
-view only.
+The categories only hold what reclaim knows how to clean. Big rocks show where everything else is: folder
+sizes of your whole home, hidden folders and `~/Library` included. Every run works them out after the clean-up
+scan; open them with `b` in the picker, or run `reclaim --rocks` for only the sizes. They are view only.
 
 ```
 big rocks   530.0G in ~   (view only, sizes from metadata)
@@ -46,8 +46,9 @@ big rocks   530.0G in ~   (view only, sizes from metadata)
      71.0G    Containers/
 ```
 
-- It walks everything, so it takes a while (about 90 s for 530 GB on an Apple silicon laptop). That's why it only runs
-  when you ask.
+- It walks everything, so it takes a while (about 90 s for 530 GB on an Apple silicon laptop). `--no-rocks`
+  skips it, and Ctrl-C while it runs skips it and carries on. A skipped scan saves no report.
+- The progress bar's percentage is an estimate from the last report's total; on a first run there is none.
 - Only names, sizes and other file system metadata are read; no file is opened.
 - `.ssh`, `.aws`, `.gnupg`, `.azure`, `.kube`, `gcloud`, app bundles and media libraries show as one total.
   Their contents are not listed or saved.
@@ -135,7 +136,8 @@ Under sudo, reclaim still works on your files: it uses your home folder, and run
 --big-file-gb N   list files of at least N GB for review (default 1)
 --no-big-files    skip the big-file listing
 --dry-run         scan and print a report; never deletes
---rocks           the largest folders and what changed since the last report; never deletes
+--rocks           only the largest folders and what changed since the last report; never deletes
+--no-rocks        skip sizing the whole home folder (faster; no report is saved)
 --json            with --dry-run or --rocks: JSON
 --limit N         with --dry-run or --rocks: rows per category or folder (0 = all, default 10)
 ```

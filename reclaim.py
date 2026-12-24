@@ -281,26 +281,84 @@ def _cmd_out(cmd: List[str], timeout: float = 30, any_rc: bool = False, user: bo
     return r.stdout
 
 
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+BAR_WIDTH = 24
+
+
+def bar_cells(fraction: Optional[float], frame: int, width: int = BAR_WIDTH, fancy: bool = True) -> str:
+    """A progress bar. Without a fraction (total unknown) a block slides back and forth."""
+    full, empty = ("█", "░") if fancy else ("#", "-")
+    if fraction is None:
+        block = width // 4
+        span = width - block
+        at = frame % (2 * span)
+        at = at if at <= span else 2 * span - at
+        return empty * at + full * block + empty * (span - at)
+    done = int(max(0.0, min(1.0, fraction)) * width)
+    return full * done + empty * (width - done)
+
+
 class Progress:
     """One self-overwriting status line on stderr while scanning."""
 
     def __init__(self, enabled: bool) -> None:
         self.enabled = enabled
-        self.dirs = 0
+        encoding = getattr(sys.stderr, "encoding", "") or ""
+        self.fancy = "utf" in encoding.lower()
+        self.color = enabled and "NO_COLOR" not in os.environ
+        self.hint = ""
+        self.start("scanning")
+
+    def start(self, label: str, expected: int = 0) -> None:
+        """A new phase. expected is the number of bytes the phase should end at, 0 if unknown."""
+        self.label, self.expected = label, expected
+        self.dirs = self.bytes = self.frame = 0
+        self.began = time.monotonic()
         self._last = 0.0
+
+    def _due(self) -> bool:
+        now = time.monotonic()
+        if not self.enabled or now - self._last < 0.1:
+            return False
+        self._last = now
+        self.frame += 1
+        return True
 
     def tick(self, path: str) -> None:
         self.dirs += 1
-        now = time.monotonic()
-        if self.enabled and now - self._last >= 0.1:
-            self._last = now
-            self.show(f"scanning {self.dirs} folders  {short(path)}")
+        if not self._due():
+            return
+        fraction = min(0.99, self.bytes / self.expected) if self.expected else None
+        done = human(self.bytes) if self.bytes else f"{self.dirs} folders"
+        took = int(time.monotonic() - self.began)
+        self.draw(fraction, f"{done}  {took // 60}:{took % 60:02d}", short(path))
+
+    def step(self, n: int, total: int, path: str) -> None:
+        self.frame += 1
+        if self.enabled:
+            self.draw(n / total, f"{n}/{total}", short(path))
 
     def show(self, text: str) -> None:
-        if not self.enabled:
-            return
+        if self.enabled:
+            self.frame += 1
+            self.emit(f"{self.spin()} {text}", "")
+
+    def spin(self) -> str:
+        frames = SPINNER if self.fancy else "|/-\\"
+        return frames[self.frame % len(frames)]
+
+    def draw(self, fraction: Optional[float], stats: str, detail: str) -> None:
+        bar = bar_cells(fraction, self.frame, fancy=self.fancy)
+        percent = "" if fraction is None else f"{int(fraction * 100)}%"
+        hint = f"  ({self.hint})" if self.hint else ""
+        self.emit(f"{self.spin()} {self.label:<9} {bar} {percent:>4}  {stats}{hint}  {detail}", bar)
+
+    def emit(self, line: str, bar: str) -> None:
         w = max(20, shutil.get_terminal_size((80, 20)).columns - 1)
-        sys.stderr.write("\r" + text[:w].ljust(w))
+        line = line[:w].ljust(w)
+        if self.color and bar and bar in line:
+            line = line.replace(bar, f"\033[36m{bar}\033[0m", 1)
+        sys.stderr.write("\r" + line)
         sys.stderr.flush()
 
     def done(self) -> None:
@@ -437,7 +495,7 @@ def detect_artifacts(cfg: Config, found: List[Found], now: float,
     cats: Dict[str, Category] = {}
     for n, (rule, path, root) in enumerate(found, 1):
         if progress:
-            progress.show(f"sizing {n}/{len(found)}  {short(path)}")
+            progress.step(n, len(found), path)
         size, last = dir_usage(path)
         if size < cfg.min_size:
             continue
@@ -1062,6 +1120,7 @@ def walk_sizes(root: str, progress: Optional[Progress] = None, keep: int = ROCK_
             DENIED.note(path, err)
             return node
         if progress:
+            progress.bytes += own
             progress.tick(path)
         for e in entries:
             try:
@@ -1082,6 +1141,8 @@ def walk_sizes(root: str, progress: Optional[Progress] = None, keep: int = ROCK_
                         continue
                     linked.add(key)
                 child = Rock(e.name, _alloc(st), False)
+                if progress:
+                    progress.bytes += child.size
             node.size += child.size
             if child.size >= keep:
                 node.children.append(child)
@@ -1168,6 +1229,15 @@ def load_report(path: str) -> Optional[dict]:
     return data if ok else None
 
 
+def last_total(rdir: str) -> int:
+    """Size of everything in the newest report: how far a new scan is likely to get."""
+    for name in reversed(list_reports(rdir)):
+        data = load_report(os.path.join(rdir, name))
+        if data:
+            return int(data["folders"].get(".", 0))
+    return 0
+
+
 def baseline_report(rdir: str, now: float) -> Optional[dict]:
     """What to compare with: the newest report from an earlier day, else the newest one."""
     names = list_reports(rdir)
@@ -1238,6 +1308,9 @@ def scan_rocks(cfg: Config, progress: Optional[Progress] = None, rdir: Optional[
                now: Optional[float] = None) -> Rocks:
     """Size the roots. For the home folder, also save a report and compare it with an earlier one."""
     DENIED.reset()
+    rdir = rdir or report_dir()
+    if progress:
+        progress.start("sizing", last_total(rdir) if cfg.roots == [HOME] else 0)
     trees = []
     for root in cfg.roots:
         if os.path.isdir(root) and not os.path.islink(root):
@@ -1249,7 +1322,6 @@ def scan_rocks(cfg: Config, progress: Optional[Progress] = None, rdir: Optional[
     if cfg.roots != [HOME] or not trees:
         return rocks  # reports of different folders can't be compared
     now = now or time.time()
-    rdir = rdir or report_dir()
     folders = flatten(top)
     unreadable = len(DENIED.no_permission) + len(DENIED.privacy)
     old = baseline_report(rdir, now)
@@ -1293,6 +1365,18 @@ def rocks_lines(rocks: Rocks, limit: int = 10, depth: int = ROCK_PRINT_DEPTH) ->
         elif len(rocks.changes) > len(shown_changes):
             lines.append(f"  ... {len(rocks.changes) - len(shown_changes)} more")
     return lines
+
+
+def rocks_note(rocks: Rocks) -> str:
+    """One line for the picker: what changed most."""
+    if not rocks.since:
+        return "b: big rocks (changes show from the next run on)"
+    when = datetime.fromtimestamp(rocks.since).strftime("%m-%d %H:%M")
+    if not rocks.changes:
+        return f"b: big rocks (nothing changed by {human(CHANGE_MIN)} or more since {when})"
+    name, d = rocks.changes[0]
+    more = f", {len(rocks.changes) - 1} more" if len(rocks.changes) > 1 else ""
+    return f"since {when}: {signed(d)} {name}/{more}  (b: big rocks)"
 
 
 def rocks_json(rocks: Rocks) -> dict:
@@ -1400,12 +1484,15 @@ def headline() -> str:
     return f"disk-reclaim {__version__}   {human(du.free)} free of {human(du.total)}{who}"
 
 
-def print_report(cats: List[Category], limit: int, out=None, space: Optional[Space] = None) -> None:
+def print_report(cats: List[Category], limit: int, out=None, space: Optional[Space] = None,
+                 rocks: Optional[Rocks] = None) -> None:
     out = out or sys.stdout
     now = time.time()
     print(headline() + "\n", file=out)
     if space:
         print("\n".join(space_lines(space, now)) + "\n", file=out)
+    if rocks:
+        print("\n".join(rocks_lines(rocks, limit)) + "\n", file=out)
     if not cats:
         print("nothing found to reclaim", file=out)
         return
@@ -1428,12 +1515,14 @@ def print_report(cats: List[Category], limit: int, out=None, space: Optional[Spa
           "Run reclaim without --dry-run to choose and clean.", file=out)
 
 
-def report_json(cats: List[Category], warnings: List[str], space: Optional[Space] = None) -> dict:
+def report_json(cats: List[Category], warnings: List[str], space: Optional[Space] = None,
+                rocks: Optional[Rocks] = None) -> dict:
     du = shutil.disk_usage(HOME)
     return {
         "version": __version__,
         "disk": {"total": du.total, "free": du.free},
         "space": asdict(space) if space else None,
+        "rocks": rocks_json(rocks) if rocks else None,
         "categories": [{
             "key": c.key, "title": c.title, "hint": c.hint, "total": c.total(),
             "items": [{
@@ -1483,12 +1572,12 @@ class ScreenProgress(Progress):
 
     def __init__(self, scr) -> None:
         super().__init__(enabled=True)
-        self.scr = scr
+        self.scr, self.hint = scr, "Ctrl-C cancels"
 
-    def show(self, text: str) -> None:
+    def emit(self, line: str, bar: str) -> None:
         h, w = self.scr.getmaxyx()
         try:
-            self.scr.addnstr(h - 2, 0, (" " + fit(text, w - 3) + "   (Ctrl-C cancels)").ljust(w - 1), w - 1)
+            self.scr.addnstr(h - 2, 0, (" " + line).ljust(w - 1), w - 1)
         except curses.error:
             pass
         self.scr.refresh()
@@ -1502,15 +1591,18 @@ def fit(text: str, width: int) -> str:
 
 
 class Tui:
-    def __init__(self, scr, cats: List[Category], cfg: Config, space: Optional[Space] = None) -> None:
+    def __init__(self, scr, cats: List[Category], cfg: Config, space: Optional[Space] = None,
+                 rocks: Optional[Rocks] = None) -> None:
         self.scr, self.cats, self.cfg, self.space = scr, cats, cfg, space
         self.cat: Optional[Category] = None
         self.main_pos = self.item_pos = self.top = 0
         self.sort = "size"
         self.msg = (f"swap {human(space.swap_used)} in use, a reboot frees it  (i: where the space is)"
                     if space and space.swap_high else "")
+        if rocks:
+            self.msg = " · ".join(x for x in (rocks_note(rocks), self.msg) if x)
         self.log: List[Result] = []
-        self.rocks: Optional[Rocks] = None
+        self.rocks = rocks
         try:
             curses.curs_set(0)
         except curses.error:
@@ -1886,13 +1978,14 @@ class Tui:
                 self.show_rocks()
 
 
-def run_tui(cats: List[Category], cfg: Config, space: Optional[Space] = None) -> List[Result]:
+def run_tui(cats: List[Category], cfg: Config, space: Optional[Space] = None,
+            rocks: Optional[Rocks] = None) -> List[Result]:
     os.environ.setdefault("ESCDELAY", "25")  # Esc goes back without a 1 s pause
     locale.setlocale(locale.LC_ALL, "")
     log: List[Result] = []
 
     def body(scr) -> None:
-        tui = Tui(scr, cats, cfg, space)
+        tui = Tui(scr, cats, cfg, space, rocks)
         try:
             tui.loop()
         finally:
@@ -1938,7 +2031,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--no-big-files", action="store_true", help="skip the big-file listing")
     p.add_argument("--dry-run", action="store_true", help="scan and print a report; never deletes")
     p.add_argument("--rocks", action="store_true",
-                   help="print the largest folders and what changed since the last report; never deletes")
+                   help="only the largest folders and what changed since the last report; never deletes")
+    p.add_argument("--no-rocks", action="store_true",
+                   help="skip sizing the whole home folder (faster; no report is saved)")
     p.add_argument("--json", action="store_true", help="with --dry-run or --rocks: print JSON")
     p.add_argument("--limit", type=int, default=10, metavar="N",
                    help="with --dry-run or --rocks: rows per category or folder (0 = all, default 10)")
@@ -1946,6 +2041,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     args = p.parse_args(argv)
     if args.json and not (args.dry_run or args.rocks):
         p.error("--json needs --dry-run or --rocks")
+    if args.rocks and args.no_rocks:
+        p.error("--rocks and --no-rocks exclude each other")
     if args.limit < 0:
         p.error("--limit must be >= 0")
     if args.older_than < 0:
@@ -2004,29 +2101,45 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 130
     progress.done()
 
-    if args.json:
-        json.dump(report_json(cats, warnings, space), sys.stdout, indent=2)
-        print()
-        return 0
-    if args.dry_run:
-        print_report(cats, args.limit, space=space)
-        for w in warnings:
-            print(f"warning: {w}", file=sys.stderr)
-        return 0
-
-    if DENIED.no_permission and not IS_ROOT:
+    # ask before the long size scan, so a re-run doesn't pay for it twice
+    if not args.dry_run and DENIED.no_permission and not IS_ROOT:
         for w in warnings:
             print(f"warning: {w}", file=sys.stderr)
         if ask("Re-run with sudo to include them? [y/N] "):
             rest = sys.argv[1:] if argv is None else list(argv)
             os.execvp("sudo", ["sudo", sys.executable, os.path.realpath(__file__)] + rest)
+
+    rocks = None
+    if not args.no_rocks:
+        progress.hint = "Ctrl-C skips"
+        try:
+            rocks = scan_rocks(cfg, progress)
+            warnings += [f"sizes: {w}" for w in rocks.warnings if w not in warnings]
+        except KeyboardInterrupt:
+            warnings.append("size scan skipped; no report saved")
+        except Exception as e:  # sizes are extra too
+            warnings.append(f"sizes: {e}")
+        progress.done()
+
+    if args.json:
+        json.dump(report_json(cats, warnings, space, rocks), sys.stdout, indent=2)
+        print()
+        return 0
+    if args.dry_run:
+        print_report(cats, args.limit, space=space, rocks=rocks)
+        for w in warnings:
+            print(f"warning: {w}", file=sys.stderr)
+        return 0
+
     if not cats:
         if space:
             print("\n".join(space_lines(space)) + "\n")
+        if rocks:
+            print("\n".join(rocks_lines(rocks, args.limit)) + "\n")
         print("nothing found to reclaim")
         return 0
     try:
-        log = run_tui(cats, cfg, space)
+        log = run_tui(cats, cfg, space, rocks)
     except KeyboardInterrupt:
         return 130
     if log:
