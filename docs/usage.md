@@ -31,40 +31,69 @@ models folder is not detected), Hugging Face in its hub cache (`HF_HUB_CACHE` / 
 Ollama models share layers, so they are listed with `ollama list` and removed with `ollama rm`. When the
 server isn't running, reclaim doesn't start it and shows one protected row with the total.
 
-## Big rocks
+## The whole disk
 
-The categories only hold what reclaim knows how to clean. Big rocks show where everything else is: folder
-sizes of your whole home, hidden folders and `~/Library` included. Every run works them out after the clean-up
-scan; open them with `b` in the picker, or run `reclaim --rocks` for only the sizes. They are view only.
+The main screen accounts for every byte in use on the data volume, not only what reclaim can clean:
 
 ```
-big rocks   530.0G in ~   (view only, sizes from metadata)
-    213.0G  .cache/
-    213.0G    lm-studio/
-    202.0G      models/
-    140.0G  Library/
-     71.0G    Containers/
+672.0G used on this disk
+CAN CLEAN
+ [ ] AI models (review)        14    202.0G
+ [ ] trash                     35     42.0G
+VIEW ONLY
+     apps and their data            121.0G   partial: 3 folder(s) need sudo
+     code                            57.0G
+     other files in home             55.0G
+     macOS, system and other users   27.0G   partial: 160 folder(s) need sudo, 25 blocked by macOS privacy
+NOT COUNTED ABOVE
+     docker                          62.0G   skipped: Docker is not running (size of its disk image)
+     not visible                     77.0G   snapshots, folders that couldn't be read
 ```
 
-- It walks everything, so it takes a while (about 90 s for 530 GB on an Apple silicon laptop). `--no-rocks`
-  skips it, and Ctrl-C while it runs skips it and carries on. A skipped scan saves no report.
-- The progress bar's percentage and time left are estimates from the last report (how many folders it walked
-  and how long that took). On a first run there is neither.
-- Only names, sizes and other file system metadata are read; no file is opened.
+- → opens a view-only row and its folders. reclaim never deletes anything from those rows.
+- What the categories list is taken out of the view-only rows, so nothing is counted twice.
+- **apps and their data** puts each app together with its folders in `~/Library`, matched by bundle id. A
+  folder that only shares the app's name is a guess, and the row says `(by name)`.
+- **code** is the usual home folders for it (`git`, `go`, `src`, `projects`, `dev`, …).
+- **docker** is its disk image. With Docker running, the docker category says what in it can go.
+- **not visible** is the rest: what local snapshots hold, folders that couldn't be read, skipped parts.
+  Sizes are like `du`, so APFS clones count each time and rows can add up to more than is used.
+- **partial** rows have folders that couldn't be read: `sudo` helps for some, the macOS privacy ones need
+  Full Disk Access for your terminal.
+
+`reclaim --rocks` only sizes the disk and prints the tree, without the clean-up scan.
+
+`--skip` leaves parts out (comma separated, or repeated):
+
+| Part | Effect |
+|---|---|
+| `apps` | `/Applications`, `~/Applications`, `~/Library` and the shared Application Support are not sized |
+| `system` | everything outside your home and `/Applications` is not sized |
+| `docker` | Docker is not asked what can go; its disk image is still sized |
+| `sizes` | no sizing at all, the quickest way to clean |
+
+### How it is read
+
+- Sizing walks the whole volume with four threads (about 40 s for 580,000 folders on an Apple silicon
+  laptop, three times faster than one). The progress bar's percentage and time left are estimates from the
+  last report; on a first run there is neither. Ctrl-C while it runs skips it and carries on.
+- Only names, sizes and other file system metadata are read. **The one exception:** each app's
+  `Contents/Info.plist`, from which only the bundle id and name are used. A linked or oversized one is left
+  alone, and nothing from it is printed or saved.
 - `.ssh`, `.aws`, `.gnupg`, `.azure`, `.kube`, `gcloud`, app bundles and media libraries show as one total.
   Their contents are not listed or saved.
 - Cloud folders that aren't downloaded are not entered, so nothing gets fetched.
-- Entries under 100 MB only count in their parent; the printout starts at 1 GB (the picker shows all).
-- Sizes are like `du`: APFS clones count each time, and space held only by local snapshots isn't included.
+- Entries under 100 MB only count in their parent.
 
 ### What grew
 
-Each run over your home folder saves folder sizes to `~/.local/state/reclaim/reports/` and shows what changed
-by 500 MB or more since the newest report from an earlier day (or the previous run, if there is none).
+Each run saves folder sizes to `~/.local/state/reclaim/reports/` and shows what changed by 500 MB or more
+since the newest report from an earlier day (or the previous run, if there is none).
 
 - Reports hold folder names and sizes only, no file names, and only you can read them.
 - Kept: the last 7 days that have a report, and per day the first one and the two latest. Older ones are
   removed automatically.
+- A run with `--skip apps` or `--skip system` saves no report: the skipped part would look freed.
 - Runs with different access (sudo, Full Disk Access) see different folders; reclaim warns when that may
   explain a change.
 
@@ -110,7 +139,8 @@ points at, a snapshot newer than your last completed backup or in use by a runni
 
 - Nothing is deleted without a confirmation that lists what goes and which commands run. The exception is
   reclaim's own old size reports, removed as described above.
-- Scans read metadata, not file contents, and run no command that prints environment variables.
+- Scans read metadata, not file contents (apart from apps' `Info.plist`), and run no command that prints
+  environment variables.
 - Deletions are permanent (not to the Trash).
 - Right before each deletion the path is checked again: it must still exist, must not be or go through a
   symlink, must sit inside the folder it was found in, must keep its name, and must not be a top-level folder.
@@ -137,8 +167,8 @@ Under sudo, reclaim still works on your files: it uses your home folder, and run
 --big-file-gb N   list files of at least N GB for review (default 1)
 --no-big-files    skip the big-file listing
 --dry-run         scan and print a report; never deletes
---rocks           only the largest folders and what changed since the last report; never deletes
---no-rocks        skip sizing the whole home folder (faster; no report is saved)
+--rocks           only size the disk and show what changed since the last report; never deletes
+--skip PARTS      leave parts out: apps, system, docker, sizes
 --json            with --dry-run or --rocks: JSON
 --limit N         with --dry-run or --rocks: rows per category or folder (0 = all, default 10)
 ```
@@ -150,12 +180,11 @@ Under sudo, reclaim still works on your files: it uses your home folder, and run
 | ↑ ↓, j k, PgUp PgDn, g G | move | move |
 | space | select the category's safe items | toggle the item and move down |
 | a | select all safe items everywhere | select every selectable item, review included |
-| → or Enter | open the category | |
+| → or Enter | open the category or view-only row | open a folder in a view-only row |
 | ← or Esc | | back to categories |
 | s | | sort by size, age or name |
 | c | clean the selection | clean the selection |
 | i | where the space is | where the space is |
-| b | big rocks: → opens a folder, ← back, q closes | |
 | q | quit | quit |
 
 ## Notes

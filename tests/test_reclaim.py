@@ -58,6 +58,12 @@ class Base(unittest.TestCase):
         os.makedirs(TMP_BASE, exist_ok=True)
         self.root = os.path.realpath(tempfile.mkdtemp(dir=TMP_BASE))
         r.DENIED.reset()
+        # no test may size the real disk or touch the real size reports
+        for name, value in (("volume_root", lambda: (self.root, self.root)),
+                            ("report_dir", lambda: self.p("_reports"))):
+            patch = mock.patch.object(r, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def tearDown(self):
         for dp, dirs, _ in os.walk(self.root):
@@ -430,38 +436,148 @@ class RockTests(Base):
         mkfile(os.path.join(rdir, "2026-12-01-230000.json"), 3)          # broken: skipped
         self.assertEqual(r.baseline_report(rdir, self.stamp(2, 12))["folders"], {".": 2})
 
-    def test_scan_saves_and_compares(self):
-        home, rdir = self.p("home"), self.p("state", "reports")
-        mkfile(self.p("home", "data", "a"), r.MiB)
-        cfg = r.Config(roots=[home])
-        with mock.patch.object(r, "HOME", home), mock.patch.object(r, "ROCK_MIN", r.MiB):
-            first = r.scan_rocks(cfg, rdir=rdir, now=self.stamp(1, 9))
-            mkfile(self.p("home", "data", "b"), 3 * r.MiB)
-            with mock.patch.object(r.report_changes, "__defaults__", (r.MiB,)):
-                second = r.scan_rocks(cfg, rdir=rdir, now=self.stamp(2, 9))
-        self.assertIsNone(first.since)
-        self.assertEqual([name for name, _ in second.changes], ["data"])
-        self.assertEqual(second.warnings, [])
-        text = "\n".join(r.rocks_lines(second))
-        self.assertIn("changed since 2026-12-01 09:00", text)
-        self.assertIn("data/", text)
-        json.dumps(r.rocks_json(second))
 
-    def test_other_roots_save_no_report(self):
-        mkfile(self.p("home", "f"), 10)
-        rdir = self.p("reports")
-        r.scan_rocks(r.Config(roots=[self.p("home")]), rdir=rdir)
-        self.assertFalse(os.path.exists(rdir))
+
+class DiskTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.home = self.p("Users", "me")
+        for name, value in (("HOME", self.home), ("ROCK_MIN", r.MiB), ("ROCK_SHOW", r.MiB)):
+            patch = mock.patch.object(r, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.app("Thing", "com.example.thing")
+        self.app("Other", "org.other.app")
+        self.data("com.example.thing", "Containers")
+        self.data("Other", "Application Support")          # only the name matches
+        self.data("Nobody", "Application Support")
+        mkfile(self.p("Users", "me", "git", "proj", "f"), 2 * r.MiB)
+        mkfile(self.p("Users", "me", "stuff", "f"), 3 * r.MiB)
+        mkfile(self.p("Users", "me", ".Trash", "old", "f"), 4 * r.MiB)
+        mkfile(self.p("Users", "me", r.DOCKER_DATA, "Data", "disk.raw"), 5 * r.MiB)
+        mkfile(self.p("private", "var", "f"), 2 * r.MiB)
+
+    def app(self, name, bundle):
+        mkfile(self.p("Applications", name + ".app", "Contents", "MacOS", "bin"), 2 * r.MiB)
+        with open(self.p("Applications", name + ".app", "Contents", "Info.plist"), "wb") as fh:
+            plistlib.dump({"CFBundleIdentifier": bundle, "CFBundleName": name, "SomeKey": "not kept"}, fh)
+
+    def data(self, name, kind):
+        mkfile(os.path.join(self.home, "Library", kind, name, "f"), 2 * r.MiB)
+
+    def trash(self):
+        return [r.detect_trash(os.path.join(self.home, ".Trash"))]
+
+    def scan(self, cats=(), skip=(), used=r.GiB, **kw):
+        return r.scan_disk(list(cats), r.Config(roots=[self.home], skip=set(skip)), used=used, **kw)
+
+    def rows(self, disk, cats=()):
+        return {row.label: row for row in r.disk_rows(disk, list(cats))}
+
+    def test_every_used_byte_is_in_one_row(self):
+        cats = self.trash()
+        disk = self.scan(cats)
+        rows = self.rows(disk, cats)
+        self.assertEqual(sum(row.size for row in rows.values()) + r.listed_size(cats), r.GiB)
+        self.assertEqual(list(rows), ["apps and their data", "code", "other files in home",
+                                      "macOS, system and other users", "docker", "not visible"])
+        self.assertLess(rows["other files in home"].size, 4 * r.MiB)    # the Trash is listed, not repeated
+        self.assertEqual([c.name for c in rows["code"].tree.children], ["~/git"])
+        self.assertNotIn(".Trash", [c.name for c in rows["other files in home"].tree.children])
+
+    def test_apps_with_their_data(self):
+        apps = {c.name: c for c in self.rows(self.scan())["apps and their data"].tree.children}
+        self.assertEqual({c.name for c in apps["Thing"].children},
+                         {"the app itself", os.path.join("Containers", "com.example.thing")})
+        self.assertEqual({c.name for c in apps["Other (by name)"].children},
+                         {"the app itself", os.path.join("Application Support", "Other")})
+        rest = apps["other in " + r.short(os.path.join(self.home, "Library"))]
+        self.assertIn("Application Support", [c.name for c in rest.children])
+
+    def test_docker_stopped_or_running(self):
+        row = self.rows(self.scan())["docker"]
+        self.assertEqual(row.section, "not counted")
+        self.assertIn("not running", row.note)
+        running = r.Category("docker", "docker", "", [r.Item("build cache", r.MiB, r.OPTIONAL)])
+        disk = self.scan([running])
+        self.assertEqual(self.rows(disk, [running])["docker"].section, "view")
+        self.assertEqual(r.listed_size([running]), 0)
+        self.assertIn("--skip docker", self.rows(self.scan(skip=["docker"]))["docker"].note)
+
+    def test_skipped_parts_are_marked_and_save_no_report(self):
+        with mock.patch.object(r, "read_app_info", side_effect=AssertionError("read")):
+            rows = self.rows(self.scan(skip=["apps", "system"]))
+        for label in ("apps and their data", "macOS, system and other users"):
+            self.assertEqual(rows[label].size, -1)
+            self.assertIn("skipped: --skip", rows[label].note)
+        self.assertEqual(r.list_reports(r.report_dir()), [])
+        self.assertIn("skipped parts", rows["not visible"].note)
+
+    def test_folders_that_cannot_be_read_are_marked(self):
+        note = r._partial([("/a", False), ("/b", False), ("/c", True)])
+        with mock.patch.object(r, "IS_ROOT", False):
+            note = r._partial([("/a", False), ("/b", False), ("/c", True)])
+        self.assertEqual(note, "partial: 2 folder(s) need sudo, 1 blocked by macOS privacy")
+        self.assertEqual(r._partial([]), "")
+
+    def test_report_compares_with_the_last_one(self):
+        stamp = lambda day: time.mktime((2026, 12, day, 9, 0, 0, 0, 0, -1))
+        first = self.scan(now=stamp(1))
+        mkfile(self.p("Users", "me", "stuff", "g"), 3 * r.MiB)
+        with mock.patch.object(r.report_changes, "__defaults__", (r.MiB,)):
+            second = self.scan(now=stamp(2))
+        self.assertIsNone(first.since)
+        self.assertEqual([name for name, _ in second.changes], [os.path.join("Users", "me", "stuff")])
+        self.assertIn("~/stuff", r.disk_note(second))
+        text = "\n".join(r.disk_lines(second, []))
+        for want in ("changed since 2026-12-01 09:00", "~/stuff/", "view only", "not counted above"):
+            self.assertIn(want, text)
+        json.dumps(r.disk_json(second, []))
+
+    def test_home_only_reports_are_not_compared(self):
+        rdir = r.report_dir()
+        os.makedirs(rdir)
+        with open(os.path.join(rdir, "2026-12-01-090000.json"), "w") as fh:
+            json.dump({"time": 1, "dirs": 5, "seconds": 9, "folders": {".": 1}}, fh)
+        self.assertEqual(r.last_run(rdir), r.LastRun())
+        self.assertIsNone(self.scan().since)
+
+    def test_bad_or_linked_info_plist_is_left_alone(self):
+        mkfile(self.p("Bad.app", "Contents", "Info.plist"), 20)
+        os.makedirs(self.p("Linked.app", "Contents"))
+        os.symlink(self.p("Applications", "Thing.app", "Contents", "Info.plist"),
+                   self.p("Linked.app", "Contents", "Info.plist"))
+        self.assertEqual(r.read_app_info(self.p("Bad.app")), ("", ""))
+        self.assertEqual(r.read_app_info(self.p("Linked.app")), ("", ""))
+        self.assertEqual(r.read_app_info(self.p("Applications", "Thing.app")), ("com.example.thing", "Thing"))
+
+    def test_the_only_files_opened_are_info_plists(self):
+        opened = []
+        real = os.open
+
+        def recording(path, *a, **kw):
+            opened.append(str(path))
+            return real(path, *a, **kw)
+
+        def refuse(*a, **kw):
+            raise AssertionError(f"a scan opened {a[0]}")
+
+        with mock.patch("os.open", recording), mock.patch("builtins.open", refuse), \
+                mock.patch.object(r, "save_report", lambda *a, **kw: None):
+            self.scan(self.trash())
+        self.assertEqual(sorted(os.path.relpath(p, self.root) for p in opened),
+                         ["Applications/Other.app/Contents/Info.plist",
+                          "Applications/Thing.app/Contents/Info.plist"])
 
 
 class DefaultSizingTests(Base):
-    def run_main(self, argv, scan_rocks=None):
+    def run_main(self, argv, scan_disk=None):
         out, err = io.StringIO(), io.StringIO()
         patches = [mock.patch.object(r, "scan", lambda cfg, progress=None: ([], [])),
                    mock.patch.object(r, "space_overview", lambda: None),
                    mock.patch("sys.stdout", out), mock.patch("sys.stderr", err)]
-        if scan_rocks:
-            patches.append(mock.patch.object(r, "scan_rocks", scan_rocks))
+        if scan_disk:
+            patches.append(mock.patch.object(r, "scan_disk", scan_disk))
         for p in patches:
             p.start()
         try:
@@ -474,16 +590,16 @@ class DefaultSizingTests(Base):
     def test_sizes_are_part_of_a_normal_run(self):
         code, out, _ = self.run_main(["--dry-run"])
         self.assertEqual(code, 0)
-        self.assertIn("big rocks", out)
+        self.assertIn("the whole disk", out)
         _, out, _ = self.run_main(["--dry-run", "--json"])
-        self.assertIsNotNone(json.loads(out)["rocks"])
+        self.assertIsNotNone(json.loads(out)["disk_account"])
 
-    def test_no_rocks_skips_sizing(self):
+    def test_sizing_can_be_skipped(self):
         def never(*a, **kw):
             raise AssertionError("sized anyway")
-        code, out, _ = self.run_main(["--dry-run", "--no-rocks"], never)
+        code, out, _ = self.run_main(["--dry-run", "--skip", "sizes"], never)
         self.assertEqual(code, 0)
-        self.assertNotIn("big rocks", out)
+        self.assertNotIn("the whole disk", out)
 
     def test_ctrl_c_skips_sizing_and_goes_on(self):
         def interrupted(*a, **kw):
@@ -525,18 +641,19 @@ class DefaultSizingTests(Base):
         rdir = self.p("state")
         self.assertEqual(r.last_run(rdir), r.LastRun())
         mkfile(self.p("home", "a", "b", "f"), 10)
-        with mock.patch.object(r, "HOME", self.p("home")):
-            r.scan_rocks(r.Config(roots=[self.p("home")]), r.Progress(enabled=False), rdir=rdir)
+        with mock.patch.object(r, "HOME", self.p("home")), \
+                mock.patch.object(r, "volume_root", lambda: (self.p("home"), self.p("home"))):
+            r.scan_disk([], r.Config(roots=[self.p("home")]), r.Progress(enabled=False), rdir=rdir)
         last = r.last_run(rdir)
         self.assertEqual(last.dirs, 3)                   # home, a, b
         self.assertGreater(last.bytes, 0)
 
     def test_picker_note(self):
-        tree = r.Rock("~", 0)
-        self.assertIn("next run", r.rocks_note(r.Rocks(tree)))
-        self.assertIn("nothing changed", r.rocks_note(r.Rocks(tree, since=time.time())))
-        note = r.rocks_note(r.Rocks(tree, since=time.time(), changes=[("a/b", r.GiB), ("c", -r.GiB)]))
-        self.assertIn("+1.0G a/b/, 1 more", note)
+        self.assertEqual(r.disk_note(r.Disk(0)), "")
+        self.assertIn("nothing changed", r.disk_note(r.Disk(0, since=time.time())))
+        note = r.disk_note(r.Disk(0, since=time.time(), changes=[("a/b", r.GiB), ("c", -r.GiB)]))
+        self.assertIn("+1.0G ", note)
+        self.assertIn("a/b/, 1 more", note)
 
 
 class PrivacyTests(Base):
@@ -759,7 +876,10 @@ class SpaceTests(Base):
 class CliTests(Base):
     def test_arg_validation(self):
         self.assertTrue(r.parse_args(["--rocks", "--json"]).rocks)
-        for argv in (["--json"], ["--dry-run", "--limit", "-1"], ["--big-file-gb", "0"]):
+        self.assertEqual(r.parse_args(["--skip", "apps,system", "--skip", "docker"]).skip,
+                         {"apps", "system", "docker"})
+        for argv in (["--json"], ["--dry-run", "--limit", "-1"], ["--big-file-gb", "0"],
+                     ["--skip", "everything"], ["--rocks", "--skip", "sizes"]):
             with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
                 r.parse_args(argv)
 
