@@ -462,18 +462,36 @@ class DefaultSizingTests(Base):
         self.assertEqual({(len(s), s.count("#")) for s in slide}, {(8, 2)})
         self.assertEqual(slide[0], slide[12])
 
-    def test_progress_line_estimates_from_the_last_report(self):
-        rdir = self.p("reports")
-        self.assertEqual(r.last_total(rdir), 0)
-        r.save_report({".": 4 * r.GiB}, 0, time.time(), rdir)
-        self.assertEqual(r.last_total(rdir), 4 * r.GiB)
+    def progress_line(self, last, dirs=0, size=0):
         err = io.StringIO()
         with mock.patch("sys.stderr", err):
             progress = r.Progress(enabled=True)
-            progress.start("sizing", r.last_total(rdir))
-            progress.bytes = r.GiB
+            progress.start("sizing", last)
+            progress.dirs, progress.bytes = dirs, size
             progress.tick("/x/y")
-        self.assertIn("25%", err.getvalue())
+        return err.getvalue()
+
+    def test_eta_comes_from_the_last_run(self):
+        line = self.progress_line(r.LastRun(bytes=4 * r.GiB, dirs=100, seconds=80), dirs=24, size=3 * r.GiB)
+        self.assertIn("25%", line)                       # folders, not bytes
+        self.assertIn("~0:45 left", line)                # three quarters of three quarters of 80 s
+        self.assertIn("almost done", self.progress_line(r.LastRun(dirs=10, seconds=80), dirs=50))
+
+    def test_no_eta_without_a_timed_last_run(self):
+        line = self.progress_line(r.LastRun(bytes=4 * r.GiB), size=r.GiB)
+        self.assertIn("25%", line)
+        self.assertNotIn("left", line)
+        self.assertNotIn("%", self.progress_line(None))
+
+    def test_report_remembers_folders_and_duration(self):
+        rdir = self.p("state")
+        self.assertEqual(r.last_run(rdir), r.LastRun())
+        mkfile(self.p("home", "a", "b", "f"), 10)
+        with mock.patch.object(r, "HOME", self.p("home")):
+            r.scan_rocks(r.Config(roots=[self.p("home")]), r.Progress(enabled=False), rdir=rdir)
+        last = r.last_run(rdir)
+        self.assertEqual(last.dirs, 3)                   # home, a, b
+        self.assertGreater(last.bytes, 0)
 
     def test_picker_note(self):
         tree = r.Rock("~", 0)
